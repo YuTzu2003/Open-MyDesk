@@ -1,0 +1,421 @@
+//! LAN discovery and direct transport. Desktop payloads retain the same PAKE
+//! authentication and encrypted framing used by the relay transport.
+use std::{
+    net::SocketAddr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc as std_mpsc,
+    },
+    thread,
+    time::Duration,
+};
+
+use anyhow::{Context, Result};
+use futures_util::{SinkExt, StreamExt};
+use tokio::{
+    net::{TcpListener, UdpSocket},
+    sync::mpsc,
+};
+use tokio_tungstenite::{accept_async, tungstenite::Message};
+use uuid::Uuid;
+
+use crate::{
+    client::{ClientHandle, NetEvent, Outbound},
+    protocol::{ClientMessage, PROTOCOL_VERSION, ServerMessage},
+};
+
+const PORT: u16 = 21119;
+const DISCOVERY_PORT: u16 = 21118;
+const PREFIX: &str = "REMOTEDESK-DISCOVER-1 ";
+
+pub fn spawn_status_probe(ids: Vec<String>) -> ClientHandle {
+    let (outbound, mut commands) = mpsc::unbounded_channel();
+    let (events, receiver) = std_mpsc::channel();
+    thread::spawn(move || {
+        let result = tokio::runtime::Builder::new_current_thread().enable_all().build().and_then(|rt| {
+            rt.block_on(async {
+                let socket = UdpSocket::bind("0.0.0.0:0").await?;
+                socket.set_broadcast(true)?;
+                let mut online = std::collections::HashMap::new();
+                let deadline = tokio::time::sleep(Duration::from_secs(3));
+                tokio::pin!(deadline);
+                let mut retry = tokio::time::interval(Duration::from_millis(700));
+                let mut buf = [0; 512];
+                loop {
+                    tokio::select! {
+                        _ = &mut deadline => break,
+                        _ = retry.tick() => {
+                            for id in &ids {
+                                socket.send_to(format!("{PREFIX}{id}").as_bytes(), ("255.255.255.255", DISCOVERY_PORT)).await?;
+                            }
+                        },
+                        command = commands.recv() => if matches!(command, Some(Outbound::Stop) | None) { return Ok(()); },
+                        packet = socket.recv_from(&mut buf) => {
+                            let (n,_) = packet?;
+                            if let Ok(response) = std::str::from_utf8(&buf[..n]) {
+                                for id in &ids {
+                                    if response == format!("{PREFIX}{id} {PORT}") { online.insert(id.clone(), false); }
+                                    if response == format!("{PREFIX}{id} {PORT} BUSY") { online.insert(id.clone(), true); }
+                                }
+                            }
+                        }
+                    }
+                }
+                for id in ids {
+                    let present = online.contains_key(&id);
+                    let busy = online.get(&id).copied().unwrap_or(false);
+                    let _ = events.send(NetEvent::Server(ServerMessage::DeviceStatus {
+                        device_id: id, online: present, busy,
+                        last_seen_utc: present.then(|| chrono::Utc::now().to_rfc3339()),
+                    }));
+                }
+                Ok::<_, std::io::Error>(())
+            })
+        });
+        if let Err(error) = result {
+            let _ = events.send(NetEvent::Status(format!("狀態查詢失敗：{error}")));
+        }
+        let _ = events.send(NetEvent::Stopped);
+    });
+    ClientHandle {
+        outbound,
+        events: receiver,
+    }
+}
+
+pub fn spawn_host(device_id: String) -> ClientHandle {
+    let (out_tx, out_rx) = mpsc::unbounded_channel();
+    let (event_tx, event_rx) = std_mpsc::channel();
+    thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        match rt {
+            Ok(rt) => {
+                if let Err(error) = rt.block_on(host_loop(device_id, out_rx, event_tx.clone())) {
+                    let _ = event_tx.send(NetEvent::Status(format!("區網服務啟動失敗：{error:#}")));
+                }
+            }
+            Err(error) => {
+                let _ = event_tx.send(NetEvent::Status(format!("網路執行緒啟動失敗：{error}")));
+            }
+        }
+        let _ = event_tx.send(NetEvent::Stopped);
+    });
+    ClientHandle {
+        outbound: out_tx,
+        events: event_rx,
+    }
+}
+
+async fn host_loop(
+    device_id: String,
+    mut outbound: mpsc::UnboundedReceiver<Outbound>,
+    events: std_mpsc::Sender<NetEvent>,
+) -> Result<()> {
+    let listener = TcpListener::bind(("0.0.0.0", PORT))
+        .await
+        .context("TCP 21119 無法監聽")?;
+    let discovery = UdpSocket::bind(("0.0.0.0", DISCOVERY_PORT))
+        .await
+        .context("UDP 21118 無法監聽")?;
+    let _ = events.send(NetEvent::Status("區網在線，等待連線".into()));
+    let busy = Arc::new(AtomicBool::new(false));
+    let discovery_busy = busy.clone();
+    let discovery_id = device_id.clone();
+    let mut discovery_tasks = tokio::task::JoinSet::new();
+    discovery_tasks.spawn(async move {
+        let mut buf = [0u8; 512];
+        loop {
+            let (n, sender) = discovery.recv_from(&mut buf).await?;
+            if let Ok(query) = std::str::from_utf8(&buf[..n]) {
+                if query == format!("{PREFIX}{discovery_id}") {
+                    let suffix = if discovery_busy.load(Ordering::Relaxed) {
+                        " BUSY"
+                    } else {
+                        ""
+                    };
+                    let _ = discovery
+                        .send_to(
+                            format!("{PREFIX}{discovery_id} {PORT}{suffix}").as_bytes(),
+                            sender,
+                        )
+                        .await;
+                }
+            }
+        }
+        #[allow(unreachable_code)]
+        Ok::<_, std::io::Error>(())
+    });
+    loop {
+        tokio::select! {
+            command = outbound.recv() => if matches!(command, Some(Outbound::Stop) | None) { return Ok(()) },
+            result = discovery_tasks.join_next() => {
+                if let Some(result) = result { result??; }
+                anyhow::bail!("區網狀態服務已停止");
+            },
+            accepted = listener.accept() => {
+                let (stream, peer) = accepted?;
+                // Input and frames must not wait to be merged into packets.
+                let _ = stream.set_nodelay(true);
+                let _ = events.send(NetEvent::Status(format!("收到區網連線：{peer}")));
+                let outcome = tokio::time::timeout(Duration::from_secs(5), accept_async(stream)).await;
+                if let Ok(Ok(socket)) = outcome {
+                    busy.store(true, Ordering::Relaxed);
+                    let stop = serve_peer(socket, peer, &device_id, &mut outbound, &events).await?;
+                    busy.store(false, Ordering::Relaxed);
+                    if stop { return Ok(()); }
+                }
+                let _ = events.send(NetEvent::Status("區網在線，等待連線".into()));
+            }
+        }
+    }
+}
+
+async fn serve_peer(
+    socket: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    _peer: SocketAddr,
+    device_id: &str,
+    outbound: &mut mpsc::UnboundedReceiver<Outbound>,
+    events: &std_mpsc::Sender<NetEvent>,
+) -> Result<bool> {
+    let (mut tx, mut rx) = socket.split();
+    let first = tokio::time::timeout(Duration::from_secs(5), rx.next()).await;
+    let Some(Ok(Message::Text(text))) = first.ok().flatten() else {
+        return Ok(false);
+    };
+    let Ok(ClientMessage::Connect {
+        target_device_id,
+        controller_name,
+        unattended,
+        protocol_version,
+    }) = serde_json::from_str::<ClientMessage>(&text)
+    else {
+        return Ok(false);
+    };
+    if target_device_id != device_id || protocol_version != PROTOCOL_VERSION {
+        return Ok(false);
+    }
+    let session_id = Uuid::new_v4().to_string();
+    send(
+        &mut tx,
+        &ServerMessage::SessionWaiting {
+            session_id: session_id.clone(),
+        },
+    )
+    .await?;
+    let _ = events.send(NetEvent::Server(ServerMessage::SessionOffer {
+        session_id: session_id.clone(),
+        controller_name,
+        unattended,
+    }));
+    let mut allowed = false;
+    loop {
+        tokio::select! {
+            command = outbound.recv() => match command {
+                Some(Outbound::Stop) | None => return Ok(true),
+                Some(Outbound::Binary(bytes)) => if tx.send(Message::Binary(bytes.into())).await.is_err() { break },
+                Some(Outbound::Control(message)) => {
+                    let translated = match message {
+                        ClientMessage::Respond { session_id: id, accepted, allow_control, reason } if id == session_id => {
+                            if accepted { allowed = allow_control; Some(ServerMessage::SessionAccepted { session_id: id, allow_control }) }
+                            else { Some(ServerMessage::SessionRejected { session_id: id, reason: reason.unwrap_or_else(|| "被控端拒絕了連線".into()) }) }
+                        },
+                        ClientMessage::SessionReady { session_id: id, host_pake_message, secret_kind } if id == session_id => Some(ServerMessage::SessionReady { session_id: id, host_pake_message, secret_kind }),
+                        ClientMessage::SessionActive { session_id: id } if id == session_id => {
+                            let active = ServerMessage::SessionActive { session_id: id, allow_control: allowed };
+                            let _ = events.send(NetEvent::Server(active.clone()));
+                            Some(active)
+                        },
+                        ClientMessage::CloseSession { session_id: id, reason } if id == session_id => Some(ServerMessage::SessionEnded { session_id: id, reason }),
+                        ClientMessage::Ping => { let _ = events.send(NetEvent::Server(ServerMessage::Pong)); None },
+                        _ => None,
+                    };
+                    if let Some(message) = translated {
+                        let end = matches!(message, ServerMessage::SessionRejected { .. } | ServerMessage::SessionEnded { .. });
+                        if send(&mut tx, &message).await.is_err() || end { break; }
+                    }
+                }
+            },
+            incoming = rx.next() => match incoming {
+                Some(Ok(Message::Binary(bytes))) => { let _ = events.send(NetEvent::Binary(bytes.to_vec())); },
+                Some(Ok(Message::Text(text))) => if let Ok(message) = serde_json::from_str::<ClientMessage>(&text) {
+                    match message {
+                        ClientMessage::PakeMessage { session_id: id, message } if id == session_id => { let _ = events.send(NetEvent::Server(ServerMessage::PakeMessage { session_id: id, message })); },
+                        ClientMessage::CloseSession { session_id: id, reason } if id == session_id => { let _ = events.send(NetEvent::Server(ServerMessage::SessionEnded { session_id: id, reason })); break; },
+                        ClientMessage::Ping => { send(&mut tx, &ServerMessage::Pong).await?; },
+                        _ => {}
+                    }
+                },
+                Some(Ok(Message::Ping(bytes))) => { let _ = tx.send(Message::Pong(bytes)).await; },
+                Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => {},
+                _ => break,
+            }
+        }
+    }
+    let _ = events.send(NetEvent::Server(ServerMessage::SessionEnded {
+        session_id,
+        reason: "區網連線中斷".into(),
+    }));
+    Ok(false)
+}
+
+async fn send<S>(tx: &mut S, message: &ServerMessage) -> Result<()>
+where
+    S: futures_util::Sink<Message> + Unpin,
+    S::Error: std::error::Error + Send + Sync + 'static,
+{
+    tx.send(Message::Text(serde_json::to_string(message)?.into()))
+        .await?;
+    Ok(())
+}
+
+pub async fn discover(device_id: &str) -> Result<SocketAddr> {
+    let socket = UdpSocket::bind("0.0.0.0:0").await?;
+    socket.set_broadcast(true)?;
+    let query = format!("{PREFIX}{device_id}");
+    let mut buf = [0u8; 512];
+    let expected = format!("{PREFIX}{device_id} {PORT}");
+    let found = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut retry = tokio::time::interval(Duration::from_millis(700));
+        loop {
+            tokio::select! {
+                _ = retry.tick() => { socket.send_to(query.as_bytes(), ("255.255.255.255", DISCOVERY_PORT)).await?; }
+                packet = socket.recv_from(&mut buf) => {
+                    let (n, peer) = packet?;
+                    if buf[..n] == *expected.as_bytes() {
+                        return Ok::<_, std::io::Error>(SocketAddr::new(peer.ip(), PORT));
+                    }
+                    if buf[..n] == *format!("{expected} BUSY").as_bytes() {
+                        return Err(std::io::Error::other("裝置正在使用中，請稍後重試"));
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .context("找不到區網裝置，請確認同一網段與防火牆設定")??;
+    Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::{SinkExt, StreamExt};
+
+    #[tokio::test]
+    async fn lan_discovery_and_approval_flow() {
+        let id = "ABCDEF123456".to_owned();
+        let host = spawn_host(id.clone());
+        let status = host.events.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(
+            matches!(status, NetEvent::Status(ref s) if s.contains("區網在線")),
+            "{status:?}"
+        );
+
+        let discovery = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        discovery
+            .send_to(
+                format!("{PREFIX}{id}").as_bytes(),
+                ("127.0.0.1", DISCOVERY_PORT),
+            )
+            .await
+            .unwrap();
+        let mut buf = [0; 512];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), discovery.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], format!("{PREFIX}{id} {PORT}").as_bytes());
+
+        let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{PORT}/ws"))
+            .await
+            .unwrap();
+        socket
+            .send(Message::Text(
+                serde_json::to_string(&ClientMessage::Connect {
+                    target_device_id: id,
+                    controller_name: "test viewer".into(),
+                    unattended: false,
+                    protocol_version: PROTOCOL_VERSION,
+                })
+                .unwrap()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let Message::Text(waiting) = socket.next().await.unwrap().unwrap() else {
+            panic!("missing waiting message")
+        };
+        let ServerMessage::SessionWaiting { session_id } = serde_json::from_str(&waiting).unwrap()
+        else {
+            panic!("wrong waiting message")
+        };
+        let mut offered = false;
+        while let Ok(event) = host.events.recv_timeout(Duration::from_secs(2)) {
+            if matches!(event, NetEvent::Server(ServerMessage::SessionOffer { ref session_id, .. }) if *session_id == session_id_for_test(&waiting))
+            {
+                offered = true;
+                break;
+            }
+        }
+        assert!(offered);
+        host.outbound
+            .send(Outbound::Control(ClientMessage::Respond {
+                session_id: session_id.clone(),
+                accepted: true,
+                allow_control: false,
+                reason: None,
+            }))
+            .unwrap();
+        let Message::Text(accepted) = socket.next().await.unwrap().unwrap() else {
+            panic!("missing approval")
+        };
+        assert!(matches!(
+            serde_json::from_str::<ServerMessage>(&accepted).unwrap(),
+            ServerMessage::SessionAccepted {
+                allow_control: false,
+                ..
+            }
+        ));
+        // Discovery stays responsive while another peer owns the session.
+        discovery
+            .send_to(
+                format!("{PREFIX}ABCDEF123456").as_bytes(),
+                ("127.0.0.1", DISCOVERY_PORT),
+            )
+            .await
+            .unwrap();
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), discovery.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            &buf[..n],
+            format!("{PREFIX}ABCDEF123456 {PORT} BUSY").as_bytes()
+        );
+        host.outbound
+            .send(Outbound::Control(ClientMessage::CloseSession {
+                session_id,
+                reason: "test".into(),
+            }))
+            .unwrap();
+        let Message::Text(ended) = socket.next().await.unwrap().unwrap() else {
+            panic!("missing close")
+        };
+        assert!(matches!(
+            serde_json::from_str::<ServerMessage>(&ended).unwrap(),
+            ServerMessage::SessionEnded { .. }
+        ));
+        host.outbound.send(Outbound::Stop).unwrap();
+    }
+
+    fn session_id_for_test(waiting: &str) -> String {
+        let ServerMessage::SessionWaiting { session_id } = serde_json::from_str(waiting).unwrap()
+        else {
+            unreachable!()
+        };
+        session_id
+    }
+}

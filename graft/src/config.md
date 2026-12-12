@@ -1,0 +1,28 @@
+# src/config.rs
+
+- AccessMode · enum · L13-L18 — pub enum AccessMode
+- label · function · L21-L27 — pub fn label(self) -> &'static str
+- requires_password · function · L29-L31 — pub fn requires_password(self) -> bool
+- requires_confirmation · function · L33-L35 — pub fn requires_confirmation(self) -> bool
+- AppConfig · struct · L40-L53 — pub struct AppConfig
+- default · function · L56-L70 — fn default() -> Self
+- portable_base · function · L91-L117 — fn portable_base() -> Option<PathBuf>
+- is_portable · function · L119-L121 — pub fn is_portable() -> bool
+- path · function · L123-L133 — pub fn path() -> Result<PathBuf>
+- data_dir · function · L135-L145 — pub fn data_dir() -> Result<PathBuf>
+- load · function · L147-L166 — pub fn load() -> Result<Self>
+- adopt_deployment · function · L171-L183 — fn adopt_deployment(&mut self, json: &[u8]) -> Result<()>
+- Deployment · struct · L173-L175 — struct Deployment
+- save · function · L185-L196 — pub fn save(&self) -> Result<()>
+- password · function · L198-L200 — pub fn password(&self) -> Result<Option<String>>
+- set_password · function · L202-L205 — pub fn set_password(&mut self, password: Option<&str>) -> Result<()>
+- token · function · L207-L209 — pub fn token(&self) -> Result<Option<String>>
+- set_token · function · L211-L214 — pub fn set_token(&mut self, token: &str) -> Result<()>
+- clear_registration · function · L216-L220 — pub fn clear_registration(&mut self) -> Result<()>
+- unprotect · function · L222-L232 — fn unprotect(&self, value: Option<&str>) -> Result<Option<String>>
+- protect_text · function · L235-L239 — fn protect_text(value: &str) -> Result<String>
+- anchor_to_exe · function · L243-L252 — fn anchor_to_exe(path: PathBuf) -> PathBuf
+- dir_is_writable · function · L254-L267 — fn dir_is_writable(dir: &Path) -> bool
+- tests · module · L270-L310 — mod tests
+- packaged_service_replaces_only_the_unused_default · function · L274-L288 — fn packaged_service_replaces_only_the_unused_default()
+- portable_base_follows_env_override · function · L291-L309 — fn portable_base_follows_env_override()

@@ -1,0 +1,943 @@
+//! Threads between the network and the interface. Screen frames and input are
+//! handled here as they arrive, so neither waits for the window to redraw, and
+//! both keep working while the window is minimized.
+use std::{
+    collections::{HashSet, VecDeque},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, channel},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use eframe::{
+    egui::{self, ColorImage},
+    egui_glow, glow,
+};
+use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
+use remotedesk::{
+    client::{ClientHandle, NetEvent, Outbound},
+    protocol::{InputAction, MouseButton, SecurePayload, encode_relay_frame, split_relay_frame},
+    session::screen_available,
+    video::{
+        CursorShape, Decoder, MediaMessage, Picture, ScreenEncoder, VideoSettings, blocked_message,
+        cursor_message, cursor_shape_message, video_message,
+    },
+};
+use screenshots::{Screen, image as capture_image};
+use tokio::sync::mpsc::UnboundedSender;
+
+use crate::SharedCrypto;
+
+pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// What is left for the interface after this module took its share.
+pub enum AppEvent {
+    Net(NetEvent),
+    /// A decrypted message, or `None` if it failed authentication.
+    Payload(String, Option<SecurePayload>),
+}
+
+pub struct AppClient {
+    pub outbound: UnboundedSender<Outbound>,
+    pub events: Receiver<AppEvent>,
+}
+
+/// Runs `handler` on its own thread for every encrypted packet of a client. The
+/// handler is created on that thread because video decoders must stay on one.
+fn attach<H>(
+    client: ClientHandle,
+    ctx: egui::Context,
+    create: impl FnOnce(UnboundedSender<Outbound>) -> H + Send + 'static,
+) -> AppClient
+where
+    H: FnMut(&str, &[u8]) -> Option<AppEvent>,
+{
+    let (sender, events) = channel();
+    let outbound = client.outbound.clone();
+    let for_handler = client.outbound;
+    thread::Builder::new()
+        .name("remotedesk-media".to_owned())
+        .spawn(move || {
+            let mut handler = create(for_handler);
+            for event in client.events {
+                let event = match event {
+                    NetEvent::Binary(frame) => split_relay_frame(&frame)
+                        .and_then(|(session, packet)| handler(session, packet)),
+                    event => Some(AppEvent::Net(event)),
+                };
+                if let Some(event) = event {
+                    if sender.send(event).is_err() {
+                        return;
+                    }
+                    ctx.request_repaint();
+                }
+            }
+        })
+        .expect("could not start RemoteDesk media thread");
+    AppClient { outbound, events }
+}
+
+fn send(
+    crypto: &SharedCrypto,
+    outbound: &UnboundedSender<Outbound>,
+    session: &str,
+    plaintext: &[u8],
+) -> bool {
+    // Sealing and queueing share the lock: packets must leave in the order of
+    // their sequence numbers, whichever thread they come from.
+    let mut channels = lock(crypto);
+    channels
+        .get_mut(session)
+        .and_then(|channel| channel.seal_bytes(session, plaintext).ok())
+        .is_some_and(|packet| {
+            outbound
+                .send(Outbound::Binary(encode_relay_frame(session, &packet)))
+                .is_ok()
+        })
+}
+
+pub fn send_payload(
+    crypto: &SharedCrypto,
+    outbound: &UnboundedSender<Outbound>,
+    session: &str,
+    payload: &SecurePayload,
+) -> bool {
+    serde_json::to_vec(payload).is_ok_and(|json| send(crypto, outbound, session, &json))
+}
+
+// ---------------------------------------------------------------------------
+// Host
+
+pub struct HostMedia {
+    crypto: SharedCrypto,
+    pub input: Mutex<HostInput>,
+    flow: Mutex<Flow>,
+    /// The session whose viewer can decode video.
+    video: Mutex<Option<String>>,
+    keyframe: AtomicBool,
+    pub settings: Mutex<VideoSettings>,
+    pub jpeg_quality: u8,
+    /// The session that may see the screen.
+    pub session: Mutex<Option<String>>,
+    pub outbound: Mutex<Option<UnboundedSender<Outbound>>>,
+    pub shutdown: AtomicBool,
+}
+
+impl HostMedia {
+    pub fn new(crypto: SharedCrypto, settings: VideoSettings, jpeg_quality: u8) -> Arc<Self> {
+        Arc::new(Self {
+            crypto,
+            input: Mutex::new(HostInput::new()),
+            flow: Mutex::new(Flow::new()),
+            video: Mutex::new(None),
+            keyframe: AtomicBool::new(false),
+            settings: Mutex::new(settings),
+            jpeg_quality,
+            session: Mutex::new(None),
+            outbound: Mutex::new(None),
+            shutdown: AtomicBool::new(false),
+        })
+    }
+
+    pub fn attach(self: &Arc<Self>, client: ClientHandle, ctx: egui::Context) -> AppClient {
+        let this = self.clone();
+        attach(client, ctx, move |_| {
+            move |session: &str, packet: &[u8]| this.receive(session, packet)
+        })
+    }
+
+    fn receive(&self, session: &str, packet: &[u8]) -> Option<AppEvent> {
+        let opened = lock(&self.crypto).get_mut(session)?.open(session, packet);
+        match opened {
+            Ok(SecurePayload::Input(action)) => lock(&self.input).apply(session, action),
+            Ok(SecurePayload::FrameAck { sequence }) => lock(&self.flow).acknowledged(sequence),
+            Ok(SecurePayload::VideoReady) => *lock(&self.video) = Some(session.to_owned()),
+            Ok(SecurePayload::KeyframeRequest) => self.keyframe.store(true, Ordering::Relaxed),
+            opened => return Some(AppEvent::Payload(session.to_owned(), opened.ok())),
+        }
+        None
+    }
+
+    pub fn start_capture(self: &Arc<Self>) {
+        let this = self.clone();
+        let _ = thread::Builder::new()
+            .name("remotedesk-screen-capture".to_owned())
+            .spawn(move || this.capture_loop());
+    }
+
+    fn capture_loop(&self) {
+        let mut current: Option<String> = None;
+        let mut encoder: Option<ScreenEncoder> = None;
+        let mut retry_at = Instant::now();
+        let mut checked = Instant::now();
+        let mut sequence = 0u32;
+        let mut reported = false;
+        while !self.shutdown.load(Ordering::Relaxed) {
+            let session = lock(&self.session).clone();
+            if session != current {
+                current = session;
+                encoder = None;
+                retry_at = Instant::now();
+                reported = false;
+                *lock(&self.flow) = Flow::new();
+            }
+            let outbound = lock(&self.outbound).clone();
+            let (Some(session), Some(outbound)) = (&current, outbound) else {
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            };
+            let settings = *lock(&self.settings);
+            if checked.elapsed() > Duration::from_millis(500) {
+                checked = Instant::now();
+                // Otherwise the viewer only sees that nothing happens.
+                let blocked = !screen_available();
+                if blocked != reported {
+                    reported = blocked;
+                    let message = blocked_message(blocked);
+                    send(&self.crypto, &outbound, session, &message);
+                }
+                if encoder.as_ref().is_some_and(|e| e.outdated(settings)) {
+                    encoder = None;
+                }
+            }
+            let wants_video = lock(&self.video).as_deref() == Some(session);
+            if encoder.is_none() && wants_video && Instant::now() >= retry_at {
+                match ScreenEncoder::new(settings) {
+                    Ok(new) => {
+                        tracing::info!(encoder = new.encoder_name(), format = ?new.format());
+                        lock(&self.flow).set_target(new.format().target_bitrate());
+                        encoder = Some(new);
+                    }
+                    Err(error) => {
+                        // For example the lock screen, or a virtual machine.
+                        tracing::warn!("screen video unavailable: {error:#}");
+                        retry_at = Instant::now() + Duration::from_secs(2);
+                    }
+                }
+            }
+            let Some(active) = &mut encoder else {
+                self.send_jpeg(session, &outbound);
+                thread::sleep(Duration::from_millis(100));
+                continue;
+            };
+            let Some(bitrate) = lock(&self.flow).bitrate() else {
+                // The network or the viewer is behind. Skipping frames before
+                // they are encoded keeps the delay short and the video intact.
+                thread::sleep(Duration::from_millis(2));
+                continue;
+            };
+            active.set_bitrate(bitrate);
+            let keyframe = self.keyframe.swap(false, Ordering::Relaxed);
+            let capture = match active.next(keyframe) {
+                Ok(capture) => capture,
+                Err(error) => {
+                    tracing::info!("screen capture restarts: {error:#}");
+                    encoder = None;
+                    continue;
+                }
+            };
+            if let Some(shape) = &capture.shape {
+                send(
+                    &self.crypto,
+                    &outbound,
+                    session,
+                    &cursor_shape_message(shape),
+                );
+            }
+            if let Some(position) = capture.cursor {
+                send(&self.crypto, &outbound, session, &cursor_message(position));
+            }
+            if let Some(frame) = capture.frame {
+                sequence = sequence.wrapping_add(1);
+                let message =
+                    video_message(sequence, active.desktop(), active.format(), &frame.data);
+                lock(&self.flow).sent(sequence);
+                send(&self.crypto, &outbound, session, &message);
+            }
+        }
+    }
+
+    /// Compatibility path for viewers or screens without video support.
+    fn send_jpeg(&self, session: &str, outbound: &UnboundedSender<Outbound>) {
+        if let Some((width, height, jpeg)) = capture_jpeg(self.jpeg_quality) {
+            let payload = SecurePayload::Frame {
+                width,
+                height,
+                jpeg_base64: STANDARD.encode(jpeg),
+            };
+            send_payload(&self.crypto, outbound, session, &payload);
+        }
+    }
+}
+
+fn capture_jpeg(quality: u8) -> Option<(u32, u32, Vec<u8>)> {
+    let screen = Screen::all().ok()?.into_iter().next()?;
+    let captured = screen.capture().ok()?;
+    let (width, height) = captured.dimensions();
+    let thumbnail = capture_image::imageops::thumbnail(&captured, 1600, 900);
+    let mut jpeg = Vec::new();
+    capture_image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, quality.clamp(25, 90))
+        .encode_image(&capture_image::DynamicImage::ImageRgba8(thumbnail))
+        .ok()?;
+    Some((width, height, jpeg))
+}
+
+/// Decides how much to send from how fast frames are acknowledged.
+struct Flow {
+    waiting: VecDeque<(u32, Instant)>,
+    fastest: Option<Duration>,
+    target: u32,
+    current: u32,
+    adjusted: Instant,
+    slow: bool,
+}
+
+impl Flow {
+    const MINIMUM: u32 = 1_000_000;
+    const START: u32 = 10_000_000;
+
+    fn new() -> Self {
+        Self {
+            waiting: VecDeque::new(),
+            fastest: None,
+            target: Self::START,
+            current: Self::START,
+            adjusted: Instant::now(),
+            slow: false,
+        }
+    }
+
+    fn set_target(&mut self, target: u32) {
+        self.target = target;
+        self.current = self.current.min(target);
+    }
+
+    fn sent(&mut self, sequence: u32) {
+        self.waiting.push_back((sequence, Instant::now()));
+    }
+
+    fn acknowledged(&mut self, sequence: u32) {
+        let Some(index) = self.waiting.iter().position(|(s, _)| *s == sequence) else {
+            return;
+        };
+        let delay = self.waiting[index].1.elapsed();
+        self.waiting.drain(..=index);
+        // Drifts upwards, so that a route that became longer is accepted.
+        let fastest = self
+            .fastest
+            .map_or(delay, |f| (f + Duration::from_micros(50)).min(delay));
+        self.fastest = Some(fastest);
+        self.slow |= delay > fastest * 2 + Duration::from_millis(50);
+    }
+
+    /// The bitrate to use for the next frame, or `None` to skip it.
+    fn bitrate(&mut self) -> Option<u32> {
+        let allowed = match self.fastest {
+            Some(fastest) => fastest * 2 + Duration::from_millis(100),
+            None => Duration::from_millis(800),
+        };
+        let blocked = self
+            .waiting
+            .front()
+            .is_some_and(|(_, sent)| sent.elapsed() > allowed);
+        let since = self.adjusted.elapsed();
+        if (blocked || self.slow) && since > Duration::from_millis(400) {
+            self.current = (self.current / 4 * 3).max(Self::MINIMUM);
+            self.adjusted = Instant::now();
+            self.slow = false;
+        } else if since > Duration::from_secs(1) {
+            self.current = (self.current / 5 * 6).min(self.target);
+            self.adjusted = Instant::now();
+        }
+        (!blocked).then_some(self.current)
+    }
+}
+
+/// Injects the viewer's input, for the one session that was allowed to.
+pub struct HostInput {
+    allowed: Option<String>,
+    enigo: Option<Enigo>,
+    keys: HashSet<u16>,
+    buttons: HashSet<MouseButton>,
+}
+
+impl HostInput {
+    fn new() -> Self {
+        Self {
+            allowed: None,
+            enigo: Enigo::new(&Settings::default()).ok(),
+            keys: HashSet::new(),
+            buttons: HashSet::new(),
+        }
+    }
+
+    pub fn allow(&mut self, session: &str) {
+        self.allowed = Some(session.to_owned());
+    }
+
+    pub fn available(&self) -> bool {
+        self.enigo.is_some()
+    }
+
+    /// Withdraws permission and lets go of everything still held down.
+    pub fn revoke(&mut self) {
+        self.allowed = None;
+        for key in std::mem::take(&mut self.keys) {
+            self.key(key, Direction::Release);
+        }
+        for button in std::mem::take(&mut self.buttons) {
+            self.button(button, Direction::Release);
+        }
+    }
+
+    fn key(&mut self, key: u16, direction: Direction) {
+        if let Some(enigo) = &mut self.enigo {
+            let _ = enigo.key(Key::Other(key as u32), direction);
+        }
+    }
+
+    fn button(&mut self, button: MouseButton, direction: Direction) {
+        let button = match button {
+            MouseButton::Left => Button::Left,
+            MouseButton::Right => Button::Right,
+            MouseButton::Middle => Button::Middle,
+        };
+        if let Some(enigo) = &mut self.enigo {
+            let _ = enigo.button(button, direction);
+        }
+    }
+
+    fn apply(&mut self, session: &str, action: InputAction) {
+        if self.allowed.as_deref() != Some(session) {
+            return;
+        }
+        match action {
+            InputAction::PointerMove { x, y } => {
+                if let Some(enigo) = &mut self.enigo {
+                    let _ = enigo.move_mouse(x as i32, y as i32, Coordinate::Abs);
+                }
+            }
+            InputAction::MouseButton { button, pressed } => {
+                if pressed && self.buttons.insert(button) {
+                    self.button(button, Direction::Press);
+                } else if !pressed && self.buttons.remove(&button) {
+                    self.button(button, Direction::Release);
+                }
+            }
+            InputAction::Scroll {
+                horizontal,
+                vertical,
+            } => {
+                if let Some(enigo) = &mut self.enigo {
+                    if vertical != 0 {
+                        let _ = enigo.scroll(vertical, Axis::Vertical);
+                    }
+                    if horizontal != 0 {
+                        let _ = enigo.scroll(horizontal, Axis::Horizontal);
+                    }
+                }
+            }
+            InputAction::Key {
+                virtual_key,
+                pressed,
+            } => {
+                if pressed {
+                    // Arrives repeatedly while the key is held.
+                    self.keys.insert(virtual_key);
+                    self.key(virtual_key, Direction::Press);
+                } else if self.keys.remove(&virtual_key) {
+                    self.key(virtual_key, Direction::Release);
+                }
+            }
+            InputAction::Text { value } => {
+                if let Some(enigo) = &mut self.enigo {
+                    let _ = enigo.text(&value);
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Viewer
+
+#[derive(Default)]
+pub struct RemoteScreen {
+    /// Size of the remote desktop; zero until the first picture.
+    pub desktop: (u32, u32),
+    /// Size of the pictures that arrive, which may be smaller.
+    pub size: (usize, usize),
+    /// New since the interface last looked.
+    picture: Option<Picture>,
+    pub jpeg: Option<ColorImage>,
+    /// Whether the latest picture came as video.
+    pub video: bool,
+    pub shape: Option<CursorShape>,
+    /// `None` until the host reported it; inside, `None` means hidden.
+    pub cursor: Option<Option<(i32, i32)>>,
+    /// The host is at its lock screen or an administrator prompt.
+    pub blocked: bool,
+    arrivals: VecDeque<Instant>,
+}
+
+impl RemoteScreen {
+    fn arrived(&mut self) {
+        self.arrivals.push_back(Instant::now());
+        self.frames_per_second();
+    }
+
+    pub fn frames_per_second(&mut self) -> usize {
+        while self
+            .arrivals
+            .front()
+            .is_some_and(|t| t.elapsed() > Duration::from_secs(1))
+        {
+            self.arrivals.pop_front();
+        }
+        self.arrivals.len()
+    }
+}
+
+#[derive(Default)]
+pub struct ViewerMedia {
+    pub screen: Mutex<RemoteScreen>,
+    /// Set once this computer is known to decode video.
+    pub can_decode: AtomicBool,
+}
+
+impl ViewerMedia {
+    pub fn attach(
+        self: &Arc<Self>,
+        client: ClientHandle,
+        crypto: SharedCrypto,
+        ctx: egui::Context,
+    ) -> AppClient {
+        let this = self.clone();
+        let repaint = ctx.clone();
+        attach(client, ctx, move |outbound| {
+            let mut decoder = match Decoder::new() {
+                Ok(decoder) => Some(decoder),
+                Err(error) => {
+                    tracing::warn!("no video decoder: {error:#}");
+                    None
+                }
+            };
+            this.can_decode.store(decoder.is_some(), Ordering::Relaxed);
+            let mut spare = Picture::default();
+            move |session: &str, packet: &[u8]| {
+                let opened = lock(&crypto).get_mut(session)?.open_bytes(session, packet);
+                let message = match opened {
+                    Ok(message) if message.first() != Some(&b'{') => message,
+                    Ok(json) => match serde_json::from_slice(&json) {
+                        Ok(SecurePayload::Frame {
+                            width,
+                            height,
+                            jpeg_base64,
+                        }) => {
+                            this.show_jpeg((width, height), &jpeg_base64);
+                            repaint.request_repaint();
+                            return None;
+                        }
+                        payload => {
+                            return Some(AppEvent::Payload(session.to_owned(), payload.ok()));
+                        }
+                    },
+                    Err(_) => return Some(AppEvent::Payload(session.to_owned(), None)),
+                };
+                match MediaMessage::parse(&message)? {
+                    MediaMessage::Video {
+                        sequence,
+                        desktop,
+                        size,
+                        data,
+                    } => {
+                        let size = (size.0 as usize, size.1 as usize);
+                        match decoder.as_mut()?.decode(data, size, &mut spare) {
+                            Ok(true) => {
+                                let mut screen = lock(&this.screen);
+                                screen.desktop = desktop;
+                                screen.size = size;
+                                screen.jpeg = None;
+                                screen.video = true;
+                                screen.arrived();
+                                // Reuses the buffers of a picture never shown.
+                                let full = std::mem::take(&mut spare);
+                                spare = screen.picture.replace(full).unwrap_or_default();
+                            }
+                            Ok(false) => {}
+                            Err(error) => {
+                                tracing::warn!("video decoding restarts: {error:#}");
+                                decoder = Decoder::new().ok();
+                                let request = SecurePayload::KeyframeRequest;
+                                send_payload(&crypto, &outbound, session, &request);
+                            }
+                        }
+                        let ack = SecurePayload::FrameAck { sequence };
+                        send_payload(&crypto, &outbound, session, &ack);
+                    }
+                    MediaMessage::Cursor(position) => {
+                        lock(&this.screen).cursor = Some(position);
+                    }
+                    MediaMessage::CursorShape(shape) => {
+                        lock(&this.screen).shape = Some(shape);
+                    }
+                    MediaMessage::Blocked(blocked) => {
+                        lock(&this.screen).blocked = blocked;
+                    }
+                }
+                repaint.request_repaint();
+                None
+            }
+        })
+    }
+
+    fn show_jpeg(&self, desktop: (u32, u32), jpeg_base64: &str) {
+        let image = STANDARD
+            .decode(jpeg_base64)
+            .ok()
+            .and_then(|jpeg| image::load_from_memory(&jpeg).ok());
+        if let Some(image) = image {
+            let rgba = image.to_rgba8();
+            let size = [rgba.width() as usize, rgba.height() as usize];
+            let mut screen = lock(&self.screen);
+            screen.desktop = desktop;
+            screen.size = (size[0], size[1]);
+            screen.jpeg = Some(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()));
+            screen.video = false;
+            screen.arrived();
+        }
+    }
+}
+
+/// Draws NV12 pictures with a shader, so the CPU never converts colors.
+#[derive(Default)]
+pub struct VideoPainter {
+    gl: Mutex<Option<GlVideo>>,
+}
+
+struct GlVideo {
+    program: glow::Program,
+    vertices: glow::VertexArray,
+    textures: [glow::Texture; 2],
+    size: (usize, usize),
+}
+
+const VERTEX_SHADER: &str = "#version 330
+out vec2 at;
+void main() {
+    at = vec2(gl_VertexID & 1, gl_VertexID >> 1);
+    gl_Position = vec4(at.x * 2.0 - 1.0, 1.0 - at.y * 2.0, 0.0, 1.0);
+}";
+
+// BT.709 studio range, matching video::Converter.
+const FRAGMENT_SHADER: &str = "#version 330
+in vec2 at;
+out vec4 color;
+uniform sampler2D luma;
+uniform sampler2D chroma;
+void main() {
+    float y = (texture(luma, at).r - 16.0 / 255.0) * 255.0 / 219.0;
+    vec2 c = (texture(chroma, at).rg - 128.0 / 255.0) * 255.0 / 224.0;
+    color = vec4(
+        y + 1.5748 * c.y,
+        y - 0.1873 * c.x - 0.4681 * c.y,
+        y + 1.8556 * c.x,
+        1.0);
+}";
+
+impl VideoPainter {
+    pub fn shape(self: &Arc<Self>, media: &Arc<ViewerMedia>, rect: egui::Rect) -> egui::Shape {
+        let (this, media) = (self.clone(), media.clone());
+        let paint = move |_: egui::PaintCallbackInfo, painter: &egui_glow::Painter| {
+            let picture = lock(&media.screen).picture.take();
+            let mut gl = lock(&this.gl);
+            if gl.is_none() {
+                match GlVideo::new(painter.gl()) {
+                    Ok(new) => *gl = Some(new),
+                    Err(error) => {
+                        tracing::error!("video shader: {error}");
+                        return;
+                    }
+                }
+            }
+            if let Some(video) = gl.as_mut() {
+                video.paint(painter.gl(), picture.as_ref());
+            }
+        };
+        egui::Shape::Callback(egui::PaintCallback {
+            rect,
+            callback: Arc::new(egui_glow::CallbackFn::new(paint)),
+        })
+    }
+
+    /// Prevents the last picture of one session from showing in the next.
+    pub fn clear(&self) {
+        if let Some(video) = lock(&self.gl).as_mut() {
+            video.size = (0, 0);
+        }
+    }
+}
+
+impl GlVideo {
+    fn new(gl: &glow::Context) -> Result<Self, String> {
+        use glow::HasContext as _;
+        unsafe {
+            let program = gl.create_program()?;
+            for (kind, source) in [
+                (glow::VERTEX_SHADER, VERTEX_SHADER),
+                (glow::FRAGMENT_SHADER, FRAGMENT_SHADER),
+            ] {
+                let shader = gl.create_shader(kind)?;
+                gl.shader_source(shader, source);
+                gl.compile_shader(shader);
+                if !gl.get_shader_compile_status(shader) {
+                    return Err(gl.get_shader_info_log(shader));
+                }
+                gl.attach_shader(program, shader);
+                gl.delete_shader(shader);
+            }
+            gl.link_program(program);
+            if !gl.get_program_link_status(program) {
+                return Err(gl.get_program_info_log(program));
+            }
+            let textures = [gl.create_texture()?, gl.create_texture()?];
+            for texture in textures {
+                gl.bind_texture(glow::TEXTURE_2D, Some(texture));
+                for (name, value) in [
+                    (glow::TEXTURE_MIN_FILTER, glow::LINEAR),
+                    (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
+                    (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
+                    (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+                ] {
+                    gl.tex_parameter_i32(glow::TEXTURE_2D, name, value as i32);
+                }
+            }
+            Ok(Self {
+                program,
+                vertices: gl.create_vertex_array()?,
+                textures,
+                size: (0, 0),
+            })
+        }
+    }
+
+    fn paint(&mut self, gl: &glow::Context, picture: Option<&Picture>) {
+        use glow::HasContext as _;
+        unsafe {
+            if let Some(picture) = picture {
+                let size = (picture.width, picture.height);
+                let planes = [
+                    (&picture.luma, 1, glow::R8, glow::RED),
+                    (&picture.chroma, 2, glow::RG8, glow::RG),
+                ];
+                gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+                for (texture, (data, divide, internal, format)) in self.textures.iter().zip(planes)
+                {
+                    let (width, height) = ((size.0 / divide) as i32, (size.1 / divide) as i32);
+                    gl.bind_texture(glow::TEXTURE_2D, Some(*texture));
+                    if self.size == size {
+                        gl.tex_sub_image_2d(
+                            glow::TEXTURE_2D,
+                            0,
+                            0,
+                            0,
+                            width,
+                            height,
+                            format,
+                            glow::UNSIGNED_BYTE,
+                            glow::PixelUnpackData::Slice(Some(data)),
+                        );
+                    } else {
+                        gl.tex_image_2d(
+                            glow::TEXTURE_2D,
+                            0,
+                            internal as i32,
+                            width,
+                            height,
+                            0,
+                            format,
+                            glow::UNSIGNED_BYTE,
+                            glow::PixelUnpackData::Slice(Some(data)),
+                        );
+                    }
+                }
+                self.size = size;
+            }
+            if self.size == (0, 0) {
+                return;
+            }
+            gl.use_program(Some(self.program));
+            gl.disable(glow::BLEND);
+            for (unit, name) in ["luma", "chroma"].into_iter().enumerate() {
+                gl.active_texture(glow::TEXTURE0 + unit as u32);
+                gl.bind_texture(glow::TEXTURE_2D, Some(self.textures[unit]));
+                let location = gl.get_uniform_location(self.program, name);
+                gl.uniform_1_i32(location.as_ref(), unit as i32);
+            }
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_vertex_array(Some(self.vertices));
+            gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flow_skips_frames_and_lowers_the_bitrate_when_acks_stop() {
+        let mut flow = Flow::new();
+        flow.set_target(20_000_000);
+        flow.sent(1);
+        flow.acknowledged(1);
+        assert_eq!(flow.bitrate(), Some(Flow::START));
+
+        flow.sent(2);
+        flow.waiting[0].1 -= Duration::from_secs(1);
+        flow.adjusted -= Duration::from_millis(500);
+        assert_eq!(flow.bitrate(), None);
+        assert_eq!(flow.current, Flow::START / 4 * 3);
+
+        // Frames flow again at the lower rate, then it climbs to the target.
+        flow.acknowledged(2);
+        flow.slow = false;
+        assert_eq!(flow.bitrate(), Some(Flow::START / 4 * 3));
+        for _ in 0..20 {
+            flow.adjusted -= Duration::from_secs(2);
+            flow.bitrate();
+        }
+        assert_eq!(flow.current, 20_000_000);
+    }
+
+    #[test]
+    fn input_needs_permission_for_that_exact_session() {
+        let mut input = HostInput::new();
+        input.enigo = None; // never touch the real desktop
+        let press = || InputAction::Key {
+            virtual_key: 0x41,
+            pressed: true,
+        };
+        input.apply("session", press());
+        assert!(input.keys.is_empty());
+        input.allow("session");
+        input.apply("intruder", press());
+        assert!(input.keys.is_empty());
+        input.apply("session", press());
+        assert!(input.keys.contains(&0x41));
+        input.revoke();
+        assert!(input.keys.is_empty());
+        input.apply("session", press());
+        assert!(input.keys.is_empty());
+    }
+
+    /// The whole path on this computer's real screen: capture, encode, encrypt,
+    /// P2P, decrypt, decode, acknowledge.
+    /// cargo test --release --bin open-mydesk media_path -- --ignored --nocapture
+    #[test]
+    #[ignore = "needs a desktop and a graphics card"]
+    fn media_path_from_screen_to_decoded_picture() {
+        use remotedesk::{
+            client, crypto::SecureChannel, protocol::ClientMessage, protocol::ServerMessage,
+        };
+        fn wait<T>(client: &AppClient, pick: impl Fn(AppEvent) -> Option<T>) -> T {
+            let limit = Instant::now() + Duration::from_secs(20);
+            loop {
+                let left = limit.saturating_duration_since(Instant::now());
+                let event = client.events.recv_timeout(left).expect("event in time");
+                if let Some(found) = pick(event) {
+                    return found;
+                }
+            }
+        }
+        let setting = |name: &str, default: u32| {
+            let value = std::env::var(name).ok().and_then(|v| v.parse().ok());
+            value.unwrap_or(default)
+        };
+        let reservation = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = reservation.local_addr().unwrap();
+        drop(reservation);
+        let data = std::env::temp_dir().join(format!("remotedesk-{}", uuid::Uuid::new_v4()));
+        thread::spawn(move || {
+            let runtime = tokio::runtime::Runtime::new().unwrap();
+            runtime.block_on(remotedesk::relay::run_server(address, data, None))
+        });
+        let url = format!("ws://{address}");
+        let ctx = egui::Context::default();
+        let settings = VideoSettings {
+            max_height: setting("HEIGHT", 1080),
+            fps: setting("FPS", 60),
+        };
+        let host_crypto = SharedCrypto::default();
+        let media = HostMedia::new(host_crypto.clone(), settings, 55);
+        let host = media.attach(client::spawn_host(url.clone(), None, None), ctx.clone());
+        let id = wait(&host, |e| match e {
+            AppEvent::Net(NetEvent::Server(ServerMessage::Registered { device_id, .. })) => {
+                Some(device_id)
+            }
+            _ => None,
+        });
+        let viewer_crypto = SharedCrypto::default();
+        let screen = Arc::new(ViewerMedia::default());
+        let controller = client::spawn_controller(url, id, "test".into(), false);
+        let viewer = screen.attach(controller, viewer_crypto.clone(), ctx);
+        let session = wait(&host, |e| match e {
+            AppEvent::Net(NetEvent::Server(ServerMessage::SessionOffer { session_id, .. })) => {
+                Some(session_id)
+            }
+            _ => None,
+        });
+        let accept = ClientMessage::Respond {
+            session_id: session.clone(),
+            accepted: true,
+            allow_control: false,
+            reason: None,
+        };
+        host.outbound.send(Outbound::Control(accept)).unwrap();
+        for client in [&host, &viewer] {
+            wait(client, |e| {
+                matches!(e, AppEvent::Net(NetEvent::DirectConnected(_))).then_some(())
+            });
+        }
+        for (crypto, is_host) in [(&host_crypto, true), (&viewer_crypto, false)] {
+            let channel = SecureChannel::from_shared_secret(b"secret", &session, is_host).unwrap();
+            lock(crypto).insert(session.clone(), channel);
+        }
+        assert!(screen.can_decode.load(Ordering::Relaxed));
+        let ready = SecurePayload::VideoReady;
+        assert!(send_payload(
+            &viewer_crypto,
+            &viewer.outbound,
+            &session,
+            &ready
+        ));
+        *lock(&media.outbound) = Some(host.outbound.clone());
+        *lock(&media.session) = Some(session);
+        media.start_capture();
+        for _ in 0..5 {
+            thread::sleep(Duration::from_secs(1));
+            let mut shown = lock(&screen.screen);
+            let fps = shown.frames_per_second();
+            let flow = lock(&media.flow);
+            println!(
+                "{:?} {} frames/s, fastest round trip {:.1?}, {} waiting, {:.1} Mbit/s allowed",
+                shown.size,
+                fps,
+                flow.fastest.unwrap_or_default(),
+                flow.waiting.len(),
+                flow.current as f64 / 1e6,
+            );
+        }
+        let shown = lock(&screen.screen);
+        assert!(shown.video && shown.picture.is_some() && shown.shape.is_some());
+        media.shutdown.store(true, Ordering::Relaxed);
+    }
+}

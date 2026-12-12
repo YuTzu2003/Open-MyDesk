@@ -1,0 +1,21 @@
+{
+  "graftReads": 0,
+  "sourceReads": 39,
+  "savedTokens": 0,
+  "injectedPointers": [
+    "src/p2p.rs:L22-L23",
+    "cloud/signaling/src/index.js",
+    "src/database.rs:L31-L69",
+    "cloud/signaling/test.mjs:L8-L37",
+    "src/crypto.rs:L74-L102",
+    "src/config.rs:L240-L244",
+    "src/video.rs:L1186-L1189",
+    "src/main.rs:L1921-L1942"
+  ],
+  "nudges": 0,
+  "promptAsks": 12,
+  "host": "claude-code",
+  "lastBillingUuid": "22c1d5ba-7d99-456a-b136-09aeada87c92",
+  "inputCostMicros": 27585199,
+  "inputTokensBilled": 46234321
+}

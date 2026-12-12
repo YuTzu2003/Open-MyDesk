@@ -1,0 +1,50 @@
+# src/media.rs
+
+- lock · function · L34-L38 — pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T>
+- AppEvent · enum · L41-L45 — pub enum AppEvent
+- AppClient · struct · L47-L50 — pub struct AppClient
+- attach · function · L54-L85 — fn attach<H>(
+- send · function · L87-L104 — fn send(
+- send_payload · function · L106-L113 — pub fn send_payload(
+- HostMedia · struct · L118-L131 — pub struct HostMedia
+- new · function · L134-L147 — pub fn new(crypto: SharedCrypto, settings: VideoSettings, jpeg_quality: u8) -> Arc<Self>
+- attach · function · L149-L154 — pub fn attach(self: &Arc<Self>, client: ClientHandle, ctx: egui::Context) -> AppClient
+- receive · function · L156-L166 — fn receive(&self, session: &str, packet: &[u8]) -> Option<AppEvent>
+- start_capture · function · L168-L173 — pub fn start_capture(self: &Arc<Self>)
+- capture_loop · function · L175-L256 — fn capture_loop(&self)
+- send_jpeg · function · L259-L268 — fn send_jpeg(&self, session: &str, outbound: &UnboundedSender<Outbound>)
+- capture_jpeg · function · L271-L281 — fn capture_jpeg(quality: u8) -> Option<(u32, u32, Vec<u8>)>
+- Flow · struct · L284-L291 — struct Flow
+- MINIMUM · constant · L294-L294 — const MINIMUM: u32 = 1_000_000;
+- START · constant · L295-L295 — const START: u32 = 10_000_000;
+- new · function · L297-L306 — fn new() -> Self
+- set_target · function · L308-L311 — fn set_target(&mut self, target: u32)
+- sent · function · L313-L315 — fn sent(&mut self, sequence: u32)
+- acknowledged · function · L317-L329 — fn acknowledged(&mut self, sequence: u32)
+- bitrate · function · L332-L351 — fn bitrate(&mut self) -> Option<u32>
+- HostInput · struct · L355-L360 — pub struct HostInput
+- new · function · L363-L370 — fn new() -> Self
+- allow · function · L372-L374 — pub fn allow(&mut self, session: &str)
+- revoke · function · L377-L385 — pub fn revoke(&mut self)
+- key · function · L387-L391 — fn key(&mut self, key: u16, direction: Direction)
+- button · function · L393-L402 — fn button(&mut self, button: MouseButton, direction: Direction)
+- apply · function · L404-L450 — fn apply(&mut self, session: &str, action: InputAction)
+- RemoteScreen · struct · L457-L471 — pub struct RemoteScreen
+- arrived · function · L474-L477 — fn arrived(&mut self)
+- frames_per_second · function · L479-L488 — pub fn frames_per_second(&mut self) -> usize
+- ViewerMedia · struct · L492-L496 — pub struct ViewerMedia
+- attach · function · L499-L579 — pub fn attach(
+- show_jpeg · function · L581-L596 — fn show_jpeg(&self, desktop: (u32, u32), jpeg_base64: &str)
+- VideoPainter · struct · L601-L603 — pub struct VideoPainter
+- GlVideo · struct · L605-L610 — struct GlVideo
+- VERTEX_SHADER · constant · L612-L617 — const VERTEX_SHADER: &str = "#version 330
+- FRAGMENT_SHADER · constant · L620-L633 — const FRAGMENT_SHADER: &str = "#version 330
+- shape · function · L636-L658 — pub fn shape(self: &Arc<Self>, media: &Arc<ViewerMedia>, rect: egui::Rect) -> egui::Shape
+- clear · function · L661-L665 — pub fn clear(&self)
+- new · function · L669-L709 — fn new(gl: &glow::Context) -> Result<Self, String>
+- paint · function · L711-L768 — fn paint(&mut self, gl: &glow::Context, picture: Option<&Picture>)
+- tests · module · L772-L922 — mod tests
+- flow_skips_frames_and_lowers_the_bitrate_when_acks_stop · function · L776-L798 — fn flow_skips_frames_and_lowers_the_bitrate_when_acks_stop()
+- input_needs_permission_for_that_exact_session · function · L801-L819 — fn input_needs_permission_for_that_exact_session()
+- media_path_from_screen_to_decoded_picture · function · L826-L921 — fn media_path_from_screen_to_decoded_picture()
+- wait · function · L830-L839 — fn wait<T>(client: &AppClient, pick: impl Fn(AppEvent) -> Option<T>) -> T

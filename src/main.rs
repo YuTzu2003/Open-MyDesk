@@ -1,0 +1,2232 @@
+// No console window beside the released app.
+#![cfg_attr(not(any(debug_assertions, test)), windows_subsystem = "windows")]
+
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::TryRecvError,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use anyhow::Result;
+use eframe::egui::{self, Pos2, Rect, TextureHandle};
+use remotedesk::{
+    audit,
+    auth::{self, Account, AuthSettings},
+    client::{self, ClientHandle, NetEvent, Outbound},
+    config::AppConfig,
+    crypto::SecureChannel,
+    lan,
+    peers::{self, PeerStore},
+    protocol::{
+        ClientMessage, InputAction, MouseButton, PROTOCOL_VERSION, SecretKind, SecurePayload,
+        ServerMessage, encode_relay_frame,
+    },
+    session::{in_remote_desktop, screen_available},
+    video::VideoSettings,
+};
+use spake2::{Ed25519Group, Identity, Password, Spake2};
+use uuid::Uuid;
+
+mod media;
+mod ui;
+
+use media::{AppClient, AppEvent, HostMedia, VideoPainter, ViewerMedia, lock};
+
+type SharedCrypto = Arc<Mutex<HashMap<String, SecureChannel>>>;
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+enum Page {
+    Control,
+    Computers,
+    Settings,
+}
+
+struct Presence {
+    online: bool,
+    busy: bool,
+    checked: Instant,
+}
+
+struct ComputersUi {
+    store: Option<PeerStore>,
+    network: String,
+    monitor: Option<ClientHandle>,
+    states: HashMap<String, Presence>,
+    last_refresh: Option<Instant>,
+    name: String,
+    id: String,
+    search: String,
+    message: String,
+}
+
+impl ComputersUi {
+    fn new() -> Self {
+        let (store, message) = match AppConfig::data_dir()
+            .and_then(|dir| PeerStore::open(&dir.join("computers.sqlite3")))
+        {
+            Ok(store) => (Some(store), String::new()),
+            Err(error) => (None, format!("電腦清單無法開啟：{error:#}")),
+        };
+        Self {
+            store,
+            message,
+            network: String::new(),
+            monitor: None,
+            states: HashMap::new(),
+            last_refresh: None,
+            name: String::new(),
+            id: String::new(),
+            search: String::new(),
+        }
+    }
+}
+
+enum LoginResult {
+    SignedIn(Account),
+    PasswordReset,
+}
+
+struct LoginUi {
+    settings: AuthSettings,
+    account: Option<Account>,
+    guest: bool,
+    email: String,
+    password: String,
+    confirmation: String,
+    register: bool,
+    message: String,
+    pending: Option<std::sync::mpsc::Receiver<Result<LoginResult, String>>>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl LoginUi {
+    fn new() -> Self {
+        let (settings, message) = match AuthSettings::load() {
+            Ok(settings) => (settings, String::new()),
+            Err(error) => (AuthSettings::default(), format!("{error:#}")),
+        };
+        Self {
+            settings,
+            message,
+            account: None,
+            guest: false,
+            email: String::new(),
+            password: String::new(),
+            confirmation: String::new(),
+            register: false,
+            pending: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct PendingOffer {
+    session_id: String,
+    controller_name: String,
+    unattended: bool,
+}
+
+struct HostPake {
+    session_id: String,
+    allow_control: bool,
+    state: Spake2<Ed25519Group>,
+}
+
+struct ControllerReady {
+    session_id: String,
+    host_message: Vec<u8>,
+    secret_kind: SecretKind,
+}
+
+struct HostSession {
+    session_id: String,
+    controller_name: String,
+    allow_control: bool,
+    started_at: Option<Instant>,
+    authenticated: bool,
+    /// Whether it began while Windows Remote Desktop was in use already.
+    in_remote_desktop: bool,
+    screen_lost: Option<Instant>,
+}
+
+const REMOTE_DESKTOP_REASON: &str = "對方電腦正由 Windows 遠端桌面使用，連線已中斷";
+
+struct RemoteDeskApp {
+    ctx: egui::Context,
+    computers: ComputersUi,
+    direct_peer: Option<String>,
+    login: LoginUi,
+    config: AppConfig,
+    page: Page,
+    settings_tab: ui::SettingsTab,
+    notice: String,
+    host_client: Option<AppClient>,
+    controller_client: Option<AppClient>,
+    host_status: String,
+    controller_status: String,
+    incoming_offer: Option<PendingOffer>,
+    host_pake: Option<HostPake>,
+    host_session: Option<HostSession>,
+    host_code: Option<String>,
+    host_auth_deadline: Option<Instant>,
+    auth_failures: VecDeque<Instant>,
+    host_reregister_attempted: bool,
+    controller_target: String,
+    controller_unattended: bool,
+    controller_secret: String,
+    controller_ready: Option<ControllerReady>,
+    controller_session_id: Option<String>,
+    controller_allow_control: bool,
+    controller_authenticated: bool,
+    controller_started_at: Option<Instant>,
+    last_ping_sent: Option<Instant>,
+    relay_rtt_ms: Option<u64>,
+    viewer: Arc<ViewerMedia>,
+    video_painter: Arc<VideoPainter>,
+    jpeg_texture: Option<TextureHandle>,
+    cursor_texture: Option<(TextureHandle, egui::Vec2)>,
+    remote_rect: Option<Rect>,
+    remote_focus: bool,
+    local_ime_text: String,
+    ime_composing: bool,
+    /// Wheel movement too small to send as a whole step yet.
+    wheel_rest: egui::Vec2,
+    forwarded_keys: HashSet<u16>,
+    forwarded_mouse: HashSet<MouseButton>,
+    forwarded_modifiers: egui::Modifiers,
+    crypto: SharedCrypto,
+    host_media: Arc<HostMedia>,
+    capture_worker_started: bool,
+    fullscreen: bool,
+    actual_size: bool,
+    new_password: String,
+    confirm_password: String,
+    show_password: bool,
+    export_status: String,
+}
+
+impl RemoteDeskApp {
+    fn network_scope(&self) -> String {
+        if self.config.lan_mode {
+            "lan".into()
+        } else {
+            format!(
+                "p2p:{}",
+                self.config.server_url.trim().trim_end_matches('/')
+            )
+        }
+    }
+
+    fn refresh_computer_status(&mut self) {
+        if self.login.account.is_none() && !self.login.guest {
+            return;
+        }
+        let network = self.network_scope();
+        if self.computers.network != network {
+            if let Some(monitor) = self.computers.monitor.take() {
+                let _ = monitor.outbound.send(Outbound::Stop);
+            }
+            self.computers.network = network.clone();
+            self.computers.states.clear();
+            self.computers.last_refresh = None;
+        }
+        let events = self
+            .computers
+            .monitor
+            .as_ref()
+            .map(|m| drain_events(&m.events))
+            .unwrap_or_default();
+        for event in events {
+            match event {
+                NetEvent::Server(ServerMessage::DeviceStatus {
+                    device_id,
+                    online,
+                    busy,
+                    last_seen_utc,
+                }) => {
+                    if let Some(store) = &self.computers.store {
+                        if let Err(error) =
+                            store.last_seen(&network, &device_id, last_seen_utc.as_deref())
+                        {
+                            self.computers.message = format!("儲存裝置狀態失敗：{error:#}");
+                        }
+                    }
+                    self.computers.states.insert(
+                        device_id,
+                        Presence {
+                            online,
+                            busy,
+                            checked: Instant::now(),
+                        },
+                    );
+                }
+                NetEvent::Stopped => {
+                    self.computers.monitor = None;
+                }
+                NetEvent::Status(status)
+                    if status.contains("失敗")
+                        || status.contains("錯誤")
+                        || status.contains("重試")
+                        || status.contains("中斷") =>
+                {
+                    self.computers.states.clear();
+                    self.computers.message = status;
+                }
+                _ => {}
+            }
+        }
+        if self
+            .computers
+            .last_refresh
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(15))
+        {
+            return;
+        }
+        self.computers.last_refresh = Some(Instant::now());
+        let ids = match &self.computers.store {
+            Some(store) => match store.computers(&network) {
+                Ok(computers) => computers
+                    .into_iter()
+                    .map(|p| p.device_id)
+                    .collect::<Vec<_>>(),
+                Err(error) => {
+                    self.computers.message = format!("讀取電腦清單失敗：{error:#}");
+                    return;
+                }
+            },
+            None => return,
+        };
+        if ids.is_empty() {
+            return;
+        }
+        if self.config.lan_mode {
+            if self.computers.monitor.is_none() {
+                self.computers.monitor = Some(lan::spawn_status_probe(ids));
+            }
+        } else {
+            if self.computers.monitor.is_none() {
+                self.computers.monitor =
+                    Some(client::spawn_monitor(self.config.server_url.clone()));
+            }
+            if let Some(monitor) = &self.computers.monitor {
+                for device_id in ids {
+                    let _ =
+                        monitor
+                            .outbound
+                            .send(Outbound::Control(ClientMessage::StatusRequest {
+                                device_id,
+                            }));
+                }
+            }
+        }
+    }
+
+    fn begin_login(&mut self, google: bool, reset: bool, ctx: &egui::Context) {
+        if self.login.pending.is_some() {
+            return;
+        }
+        if self.login.register
+            && !google
+            && !reset
+            && self.login.password != self.login.confirmation
+        {
+            self.login.message = "兩次輸入的密碼不一致".into();
+            return;
+        }
+        let settings = self.login.settings.clone();
+        let email = self.login.email.trim().to_owned();
+        let password = std::mem::take(&mut self.login.password);
+        self.login.confirmation.clear();
+        let register = self.login.register;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.login.cancel = cancel.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.login.pending = Some(rx);
+        self.login.message = if google {
+            "請在瀏覽器中完成 Google 登入…"
+        } else {
+            "正在處理，請稍候…"
+        }
+        .into();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let result = if google {
+                auth::google_auth(&settings, &cancel).map(LoginResult::SignedIn)
+            } else if reset {
+                auth::reset_password(&settings, &email).map(|()| LoginResult::PasswordReset)
+            } else {
+                auth::email_auth(&settings, &email, &password, register).map(LoginResult::SignedIn)
+            };
+            let _ = tx.send(result.map_err(|error| format!("{error:#}")));
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_login(&mut self) {
+        let result = self.login.pending.as_ref().map(|rx| rx.try_recv());
+        match result {
+            Some(Ok(result)) => {
+                self.login.pending = None;
+                match result {
+                    Ok(LoginResult::SignedIn(account)) => {
+                        self.login.account = Some(account);
+                        self.login.guest = false;
+                        self.login.message.clear();
+                        self.page = Page::Control;
+                        // Accounts identify the user of this client. Host consent
+                        // and the encrypted PAKE handshake remain mandatory.
+                        self.start_host();
+                    }
+                    Ok(LoginResult::PasswordReset) => {
+                        self.login.message =
+                            "若此信箱可重設密碼，將收到重設郵件，請檢查收件匣。".into()
+                    }
+                    Err(error) => self.login.message = error,
+                }
+            }
+            Some(Err(TryRecvError::Disconnected)) => {
+                self.login.pending = None;
+                self.login.message = "登入程序已結束，請重試。".into();
+            }
+            _ => {}
+        }
+    }
+
+    fn sign_out(&mut self) {
+        self.stop_controller();
+        self.stop_host();
+        if let Some(monitor) = self.computers.monitor.take() {
+            let _ = monitor.outbound.send(Outbound::Stop);
+        }
+        self.computers.states.clear();
+        self.computers.last_refresh = None;
+        self.login.account = None;
+        self.login.guest = false;
+        self.login.password.clear();
+        self.login.confirmation.clear();
+        self.login.message.clear();
+        self.notice.clear();
+        self.fullscreen = false;
+    }
+
+    fn load(ctx: egui::Context) -> Self {
+        let (mut config, mut notice) = match AppConfig::load() {
+            Ok(config) => (config, String::new()),
+            Err(error) => (
+                AppConfig::default(),
+                format!("無法載入設定，使用預設值：{error:#}"),
+            ),
+        };
+        if config.lan_device_id.is_none() {
+            config.lan_device_id = Some(Uuid::new_v4().simple().to_string()[..12].to_uppercase());
+            if let Err(error) = config.save() {
+                config.lan_device_id = None;
+                notice = format!("無法儲存區網裝置 ID：{error:#}");
+            }
+        }
+        let crypto = SharedCrypto::default();
+        let host_media =
+            HostMedia::new(crypto.clone(), video_settings(&config), config.jpeg_quality);
+        Self {
+            ctx,
+            computers: ComputersUi::new(),
+            direct_peer: None,
+            login: LoginUi::new(),
+            config,
+            page: Page::Control,
+            settings_tab: ui::SettingsTab::General,
+            notice,
+            host_client: None,
+            controller_client: None,
+            host_status: "尚未啟用".to_owned(),
+            controller_status: "尚未連線".to_owned(),
+            incoming_offer: None,
+            host_pake: None,
+            host_session: None,
+            host_code: None,
+            host_auth_deadline: None,
+            auth_failures: VecDeque::new(),
+            host_reregister_attempted: false,
+            controller_target: String::new(),
+            controller_unattended: true,
+            controller_secret: String::new(),
+            controller_ready: None,
+            controller_session_id: None,
+            controller_allow_control: false,
+            controller_authenticated: false,
+            controller_started_at: None,
+            last_ping_sent: None,
+            relay_rtt_ms: None,
+            viewer: Arc::default(),
+            video_painter: Arc::default(),
+            jpeg_texture: None,
+            cursor_texture: None,
+            remote_rect: None,
+            remote_focus: false,
+            local_ime_text: String::new(),
+            ime_composing: false,
+            wheel_rest: egui::Vec2::ZERO,
+            forwarded_keys: HashSet::new(),
+            forwarded_mouse: HashSet::new(),
+            forwarded_modifiers: egui::Modifiers::default(),
+            crypto,
+            host_media,
+            capture_worker_started: false,
+            fullscreen: false,
+            actual_size: false,
+            new_password: String::new(),
+            confirm_password: String::new(),
+            show_password: false,
+            export_status: String::new(),
+        }
+    }
+
+    fn save_config(&mut self) {
+        match self.config.save() {
+            Ok(()) => self.notice = "設定已儲存".to_owned(),
+            Err(error) => self.notice = format!("儲存設定失敗：{error:#}"),
+        }
+    }
+
+    fn start_host(&mut self) {
+        if self.host_client.is_some() {
+            return;
+        }
+        if self.config.lan_mode {
+            let device_id = match self.config.lan_device_id.clone() {
+                Some(id) => id,
+                None => {
+                    let id = Uuid::new_v4().simple().to_string()[..12].to_uppercase();
+                    self.config.lan_device_id = Some(id.clone());
+                    if let Err(error) = self.config.save() {
+                        self.host_status = format!("無法儲存區網裝置 ID：{error:#}");
+                        return;
+                    }
+                    id
+                }
+            };
+            self.host_status = "啟動區網監聽中…".into();
+            let host_client = lan::spawn_host(device_id);
+            self.serve(host_client);
+            return;
+        }
+        let token = match self.config.token() {
+            Ok(token) => token,
+            Err(_) => {
+                // The saved token is protected with Windows DPAPI bound to the
+                // Windows user that created it. A portable copy moved to another
+                // PC or user cannot decrypt it, so the saved registration is
+                // unusable here. Clear it and register fresh instead of dead-ending.
+                if let Err(error) = self.config.clear_registration() {
+                    self.host_status = format!("清除無法使用的裝置授權資料失敗：{error:#}");
+                    return;
+                }
+                self.notice =
+                    "偵測到無法解密的裝置授權資料（可能是從其他電腦複製而來），已重新註冊"
+                        .to_owned();
+                None
+            }
+        };
+        self.host_status = "連線中…".to_owned();
+        let host_client = client::spawn_host(
+            self.config.server_url.clone(),
+            self.config.device_id.clone(),
+            token,
+        );
+        self.serve(host_client);
+    }
+
+    fn stop_host(&mut self) {
+        if let Some(session_id) = self
+            .host_session
+            .as_ref()
+            .map(|session| session.session_id.clone())
+        {
+            self.send_host_control(ClientMessage::CloseSession {
+                session_id: session_id.clone(),
+                reason: "被控端暫停接受連線".to_owned(),
+            });
+            self.host_auth_deadline = None;
+            self.finish_host_session(&session_id, "被控端中斷");
+        }
+        if let Some(client) = self.host_client.take() {
+            let _ = client.outbound.send(Outbound::Stop);
+        }
+        *lock(&self.host_media.outbound) = None;
+        self.host_pake = None;
+        self.incoming_offer = None;
+        self.host_code = None;
+        self.host_auth_deadline = None;
+        self.host_status = "已暫停接受連線".to_owned();
+    }
+
+    fn start_controller(&mut self) {
+        if self.controller_client.is_some() {
+            return;
+        }
+        let target = match peers::normalize_id(&self.controller_target) {
+            Ok(id) => id,
+            Err(error) => {
+                self.controller_status = error.to_string();
+                return;
+            }
+        };
+        let own_id = if self.config.lan_mode {
+            &self.config.lan_device_id
+        } else {
+            &self.config.device_id
+        };
+        if own_id.as_deref() == Some(&target) {
+            self.controller_status = "請輸入另一台電腦的 ID".into();
+            return;
+        }
+        self.computers.last_refresh = None;
+        self.direct_peer = None;
+        self.controller_target = target.clone();
+        self.controller_status = "正在連線…".to_owned();
+        self.controller_session_id = None;
+        self.controller_ready = None;
+        self.controller_started_at = None;
+        self.controller_allow_control = false;
+        self.controller_authenticated = false;
+        self.relay_rtt_ms = None;
+        self.controller_secret.clear();
+        self.clear_remote_screen();
+        let client = if self.config.lan_mode {
+            client::spawn_lan_controller(
+                target,
+                self.config.display_name.clone(),
+                self.controller_unattended,
+            )
+        } else {
+            client::spawn_controller(
+                self.config.server_url.clone(),
+                target,
+                self.config.display_name.clone(),
+                self.controller_unattended,
+            )
+        };
+        self.controller_client = Some(self.viewer.attach(
+            client,
+            self.crypto.clone(),
+            self.ctx.clone(),
+        ));
+        let _ = audit::log_event(
+            self.config.device_id.as_deref(),
+            None,
+            "本機使用者",
+            "connection_requested",
+            None,
+        );
+    }
+
+    fn stop_controller(&mut self) {
+        self.release_controller_inputs();
+        self.clear_crypto_for_controller();
+        if let Some(session_id) = self.controller_session_id.clone() {
+            self.send_controller_control(ClientMessage::CloseSession {
+                session_id,
+                reason: "控制端中斷".to_owned(),
+            });
+        }
+        if let Some(client) = self.controller_client.take() {
+            let _ = client.outbound.send(Outbound::Stop);
+        }
+        self.controller_session_id = None;
+        self.controller_ready = None;
+        self.controller_started_at = None;
+        self.controller_allow_control = false;
+        self.controller_authenticated = false;
+        self.clear_remote_screen();
+        self.controller_status = "已中斷".to_owned();
+        self.direct_peer = None;
+        self.clear_crypto_for_controller();
+    }
+
+    fn serve(&mut self, client: ClientHandle) {
+        *lock(&self.host_media.outbound) = Some(client.outbound.clone());
+        self.host_client = Some(self.host_media.attach(client, self.ctx.clone()));
+        if !self.capture_worker_started {
+            self.capture_worker_started = true;
+            self.host_media.start_capture();
+        }
+    }
+
+    fn clear_remote_screen(&mut self) {
+        self.viewer = Arc::default();
+        self.video_painter.clear();
+        self.jpeg_texture = None;
+        self.cursor_texture = None;
+    }
+
+    fn start_host_auth(&mut self, offer: PendingOffer, allow_control: bool) {
+        if allow_control && !lock(&self.host_media.input).available() {
+            self.host_status = "無法初始化滑鼠與鍵盤控制，請重新啟動被控端".into();
+            self.reject_offer(&offer.session_id, "被控端無法初始化滑鼠與鍵盤控制");
+            return;
+        }
+        let (secret, secret_kind) = if !offer.unattended {
+            let bytes = *Uuid::new_v4().as_bytes();
+            let number = u32::from_le_bytes(bytes[0..4].try_into().unwrap()) % 1_000_000;
+            let code = format!("{number:06}");
+            self.host_code = Some(code.clone());
+            (code, SecretKind::OneTimeCode)
+        } else {
+            match self.config.password() {
+                Ok(Some(secret)) if !secret.is_empty() => (secret, SecretKind::Password),
+                Ok(_) => {
+                    self.host_status = "尚未設定遠端存取密碼".to_owned();
+                    self.reject_offer(&offer.session_id, "被控端尚未設定密碼");
+                    return;
+                }
+                Err(error) => {
+                    self.host_status = format!("讀取密碼失敗：{error:#}");
+                    self.reject_offer(&offer.session_id, "無法讀取被控端密碼");
+                    return;
+                }
+            }
+        };
+        let device_id = (if self.config.lan_mode {
+            &self.config.lan_device_id
+        } else {
+            &self.config.device_id
+        })
+        .clone()
+        .unwrap_or_else(|| "unregistered-device".to_owned());
+        let (id_a, id_b) = pake_identities(&offer.session_id, &device_id);
+        let (state, host_message) = Spake2::<Ed25519Group>::start_b(
+            &Password::new(secret.as_bytes()),
+            &Identity::new(&id_a),
+            &Identity::new(&id_b),
+        );
+        self.host_pake = Some(HostPake {
+            session_id: offer.session_id.clone(),
+            allow_control,
+            state,
+        });
+        self.host_session = Some(HostSession {
+            session_id: offer.session_id.clone(),
+            controller_name: offer.controller_name,
+            allow_control,
+            started_at: None,
+            authenticated: false,
+            in_remote_desktop: in_remote_desktop(),
+            screen_lost: None,
+        });
+        self.send_host_control(ClientMessage::Respond {
+            session_id: offer.session_id.clone(),
+            accepted: true,
+            allow_control,
+            reason: None,
+        });
+        self.send_host_control(ClientMessage::SessionReady {
+            session_id: offer.session_id,
+            host_pake_message: host_message,
+            secret_kind,
+        });
+        self.host_status = if allow_control {
+            "驗證中（允許操控）".to_owned()
+        } else {
+            "驗證中（僅觀看）".to_owned()
+        };
+        self.host_auth_deadline = Some(Instant::now() + Duration::from_secs(45));
+        self.incoming_offer = None;
+    }
+
+    fn reject_offer(&mut self, session_id: &str, reason: &str) {
+        self.send_host_control(ClientMessage::Respond {
+            session_id: session_id.to_owned(),
+            accepted: false,
+            allow_control: false,
+            reason: Some(reason.to_owned()),
+        });
+        let _ = audit::log_event(
+            self.config.device_id.as_deref(),
+            Some(session_id),
+            "連線請求",
+            "rejected",
+            None,
+        );
+        self.incoming_offer = None;
+    }
+
+    fn authenticate_controller(&mut self) {
+        if !self.config.lan_mode && self.direct_peer.is_none() {
+            self.controller_status = "正在建立 P2P 通道，請稍候再驗證".into();
+            return;
+        }
+        let Some(ready) = self.controller_ready.take() else {
+            return;
+        };
+        let secret = match ready.secret_kind {
+            SecretKind::Password => self.controller_secret.clone(),
+            SecretKind::OneTimeCode => self.controller_secret.trim().to_owned(),
+        };
+        if secret.is_empty() {
+            self.controller_status = match ready.secret_kind {
+                SecretKind::Password => "請輸入密碼".to_owned(),
+                SecretKind::OneTimeCode => "請輸入被控端顯示的 6 位驗證碼".to_owned(),
+            };
+            self.controller_ready = Some(ready);
+            return;
+        }
+        let (id_a, id_b) = pake_identities(&ready.session_id, &self.controller_target);
+        let (state, client_message) = Spake2::<Ed25519Group>::start_a(
+            &Password::new(secret.as_bytes()),
+            &Identity::new(&id_a),
+            &Identity::new(&id_b),
+        );
+        self.controller_secret.clear();
+        let shared_secret = match state.finish(&ready.host_message) {
+            Ok(secret) => secret,
+            Err(error) => {
+                self.controller_status = format!("驗證程序失敗：{error}");
+                return;
+            }
+        };
+        match SecureChannel::from_shared_secret(&shared_secret, &ready.session_id, false) {
+            Ok(channel) => {
+                self.crypto
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(ready.session_id.clone(), channel);
+                self.send_controller_control(ClientMessage::PakeMessage {
+                    session_id: ready.session_id,
+                    message: client_message,
+                });
+                self.controller_status = "驗證中…".to_owned();
+            }
+            Err(error) => {
+                self.controller_status = format!("建立加密工作階段失敗：{error:#}");
+            }
+        }
+    }
+
+    fn poll_network(&mut self, ctx: &egui::Context) {
+        let host_events = self
+            .host_client
+            .as_ref()
+            .map(|client| drain_events(&client.events))
+            .unwrap_or_default();
+        for event in host_events {
+            let event = match event {
+                AppEvent::Net(event) => event,
+                AppEvent::Payload(session_id, payload) => {
+                    self.handle_host_payload(&session_id, payload);
+                    continue;
+                }
+            };
+            if matches!(event, NetEvent::Stopped) {
+                if let Some(id) = self.host_session.as_ref().map(|s| s.session_id.clone()) {
+                    self.finish_host_session(&id, "網路服務已停止");
+                }
+                self.host_client = None;
+                *lock(&self.host_media.outbound) = None;
+                continue;
+            }
+            self.handle_host_event(ctx, event);
+        }
+        let controller_events = self
+            .controller_client
+            .as_ref()
+            .map(|client| drain_events(&client.events))
+            .unwrap_or_default();
+        for event in controller_events {
+            let event = match event {
+                AppEvent::Net(event) => event,
+                AppEvent::Payload(session_id, payload) => {
+                    self.handle_controller_payload(&session_id, payload);
+                    continue;
+                }
+            };
+            if matches!(event, NetEvent::Stopped) {
+                self.release_controller_inputs();
+                self.controller_client = None;
+                self.controller_started_at = None;
+                self.controller_ready = None;
+                self.clear_remote_screen();
+                self.clear_crypto_for_controller();
+                continue;
+            }
+            self.handle_controller_event(event);
+        }
+        self.expire_pending_auth();
+        if self.host_session.is_some() {
+            self.end_if_remote_desktop_took_over(in_remote_desktop(), screen_available());
+        }
+        self.maybe_ping();
+    }
+
+    fn handle_host_event(&mut self, ctx: &egui::Context, event: NetEvent) {
+        match event {
+            NetEvent::DirectConnected(_) => {
+                self.host_status = "P2P 通道已建立，等待密碼／驗證碼驗證".into()
+            }
+            NetEvent::DirectRtt(_) => {}
+            NetEvent::Stopped => {}
+            NetEvent::Status(status) => self.host_status = status,
+            NetEvent::Server(message) => match message {
+                ServerMessage::Registered {
+                    device_id,
+                    token,
+                    protocol_version,
+                } => {
+                    self.config.device_id = Some(device_id.clone());
+                    match self.config.set_token(&token) {
+                        Ok(()) => {
+                            self.host_reregister_attempted = false;
+                            self.host_status = if protocol_version == PROTOCOL_VERSION {
+                                "在線".to_owned()
+                            } else {
+                                "版本不相容".to_owned()
+                            };
+                            self.notice = "被控端已註冊".to_owned();
+                        }
+                        Err(error) => self.host_status = format!("保存裝置授權資料失敗：{error:#}"),
+                    }
+                }
+                ServerMessage::SessionOffer {
+                    session_id,
+                    controller_name,
+                    unattended,
+                } => {
+                    self.prune_auth_failures();
+                    if self.auth_failures.len() >= 5 {
+                        self.reject_offer(&session_id, "驗證嘗試過多，請稍後再試");
+                        return;
+                    }
+                    let offer = PendingOffer {
+                        session_id,
+                        controller_name,
+                        unattended,
+                    };
+                    if in_remote_desktop() && !screen_available() {
+                        self.reject_offer(&offer.session_id, REMOTE_DESKTOP_REASON);
+                    } else if self.host_session.is_some() || self.incoming_offer.is_some() {
+                        self.reject_offer(&offer.session_id, "被控端目前已有工作階段");
+                    } else if offer.unattended {
+                        self.start_host_auth(offer, true);
+                    } else {
+                        self.incoming_offer = Some(offer);
+                        self.host_status = "等待現場確認".to_owned();
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                            egui::UserAttentionType::Critical,
+                        ));
+                        ctx.request_repaint();
+                    }
+                }
+                ServerMessage::SessionAccepted { session_id, .. } => {
+                    if self
+                        .host_session
+                        .as_ref()
+                        .is_some_and(|s| s.session_id == session_id)
+                    {
+                        self.host_status = "已接受，驗證中".to_owned();
+                    }
+                }
+                ServerMessage::PakeMessage {
+                    session_id,
+                    message,
+                } => {
+                    self.finish_host_pake(&session_id, &message);
+                }
+                ServerMessage::SessionActive {
+                    session_id,
+                    allow_control,
+                } => {
+                    if let Some(session) = self.host_session.as_mut() {
+                        if session.session_id == session_id && session.authenticated {
+                            session.allow_control = session.allow_control && allow_control;
+                            session.started_at = Some(Instant::now());
+                            self.host_auth_deadline = None;
+                            self.host_pake = None;
+                            self.host_code = None;
+                            if session.allow_control {
+                                lock(&self.host_media.input).allow(&session_id);
+                            }
+                            *lock(&self.host_media.session) = Some(session_id);
+                            self.host_status = if allow_control {
+                                "已連線：允許操控".to_owned()
+                            } else {
+                                "已連線：僅觀看".to_owned()
+                            };
+                            let _ = audit::log_event(
+                                self.config.device_id.as_deref(),
+                                Some(&session.session_id),
+                                &session.controller_name,
+                                if allow_control {
+                                    "accepted_control"
+                                } else {
+                                    "accepted_view_only"
+                                },
+                                None,
+                            );
+                        }
+                    }
+                }
+                ServerMessage::SessionRejected { session_id, reason }
+                | ServerMessage::SessionEnded { session_id, reason } => {
+                    if self
+                        .incoming_offer
+                        .as_ref()
+                        .is_some_and(|offer| offer.session_id == session_id)
+                    {
+                        self.incoming_offer = None;
+                    }
+                    if self
+                        .host_session
+                        .as_ref()
+                        .is_some_and(|s| s.session_id == session_id)
+                    {
+                        self.finish_host_session(&session_id, &reason);
+                    }
+                    self.host_status = reason;
+                }
+                ServerMessage::VersionMismatch { .. } => self.host_status = "版本不相容".to_owned(),
+                ServerMessage::Error { message } => {
+                    // A portable copy can carry a saved device_id that this
+                    // relay does not know (fresh server, reset database), or a
+                    // token the server rejects. Recover once by discarding the
+                    // stale registration and asking for a fresh device ID over
+                    // the live connection, instead of dead-ending.
+                    let stale_registration = message.contains("Unknown device ID")
+                        || message.contains("token was rejected");
+                    if stale_registration
+                        && !self.host_reregister_attempted
+                        && self.host_client.is_some()
+                    {
+                        self.host_reregister_attempted = true;
+                        let _ = self.config.clear_registration();
+                        self.config.device_id = None;
+                        self.send_host_control(ClientMessage::RegisterHost {
+                            device_id: None,
+                            token: None,
+                            protocol_version: PROTOCOL_VERSION,
+                        });
+                        self.host_status = "裝置授權資料已失效，正在重新註冊…".to_owned();
+                    } else {
+                        self.host_status = message;
+                    }
+                }
+                ServerMessage::Pong => {}
+                ServerMessage::DeviceOffline { .. }
+                | ServerMessage::PeerEndpoint { .. }
+                | ServerMessage::PeerCandidate { .. }
+                | ServerMessage::Busy { .. }
+                | ServerMessage::SessionWaiting { .. }
+                | ServerMessage::SessionReady { .. }
+                | ServerMessage::DeviceStatus { .. } => {}
+            },
+            NetEvent::Binary(_) => {}
+        }
+    }
+
+    fn handle_controller_event(&mut self, event: NetEvent) {
+        match event {
+            NetEvent::DirectConnected(peer) => {
+                self.direct_peer = Some(peer.to_string());
+                self.controller_status = "P2P 直連已建立，請完成驗證".into();
+            }
+            NetEvent::DirectRtt(ms) => self.relay_rtt_ms = Some(ms),
+            NetEvent::Stopped => {}
+            NetEvent::Status(status) => {
+                if self.controller_client.is_some() {
+                    if status.contains("重連") || status.contains("中斷") {
+                        self.controller_status = "重連中…".to_owned();
+                        self.release_controller_inputs();
+                    } else {
+                        self.controller_status = status;
+                    }
+                }
+            }
+            NetEvent::Server(message) => match message {
+                ServerMessage::SessionWaiting { session_id } => {
+                    self.controller_session_id = Some(session_id);
+                    self.controller_status = "等待被控端確認".to_owned();
+                }
+                ServerMessage::SessionAccepted {
+                    session_id,
+                    allow_control,
+                } => {
+                    self.controller_session_id = Some(session_id);
+                    self.controller_allow_control = allow_control;
+                    self.controller_status = "已接受，等待驗證".to_owned();
+                }
+                ServerMessage::SessionReady {
+                    session_id,
+                    host_pake_message,
+                    secret_kind,
+                } => {
+                    self.controller_session_id = Some(session_id.clone());
+                    self.controller_ready = Some(ControllerReady {
+                        session_id,
+                        host_message: host_pake_message,
+                        secret_kind,
+                    });
+                    self.controller_status = "驗證中".to_owned();
+                }
+                ServerMessage::SessionActive {
+                    session_id,
+                    allow_control,
+                } => {
+                    if !self.controller_authenticated
+                        || self.controller_session_id.as_deref() != Some(&session_id)
+                    {
+                        return;
+                    }
+                    self.controller_session_id = Some(session_id);
+                    self.controller_allow_control = allow_control;
+                    self.controller_started_at = Some(Instant::now());
+                    self.controller_status = "已連線".to_owned();
+                    // Control works at once, without clicking the picture first.
+                    self.remote_focus = allow_control;
+                    self.ime_composing = false;
+                    self.last_ping_sent = None;
+                    let _ = audit::log_event(
+                        self.config.device_id.as_deref(),
+                        self.controller_session_id.as_deref(),
+                        "本機使用者",
+                        if allow_control {
+                            "connected_control"
+                        } else {
+                            "connected_view_only"
+                        },
+                        None,
+                    );
+                }
+                ServerMessage::SessionRejected { session_id, reason } => {
+                    self.stop_controller();
+                    self.controller_status = reason;
+                    self.controller_ready = None;
+                    self.controller_session_id = None;
+                    self.clear_crypto(&session_id);
+                    let _ = audit::log_event(
+                        self.config.device_id.as_deref(),
+                        Some(&session_id),
+                        "被控端",
+                        "rejected",
+                        None,
+                    );
+                }
+                ServerMessage::SessionEnded { session_id, reason } => {
+                    self.stop_controller();
+                    self.controller_status = reason;
+                    self.controller_started_at = None;
+                    self.controller_ready = None;
+                    self.release_controller_inputs();
+                    self.clear_crypto(&session_id);
+                }
+                ServerMessage::DeviceOffline {
+                    device_id,
+                    last_seen_utc,
+                } => {
+                    let reason = match last_seen_utc {
+                        Some(time) => format!("裝置 {device_id} 離線，最後上線：{time}"),
+                        None => format!("找不到裝置 {device_id}"),
+                    };
+                    self.stop_controller();
+                    self.controller_status = reason;
+                }
+                ServerMessage::Busy { device_id } => {
+                    let reason = format!("裝置 {device_id} 正在使用中");
+                    self.stop_controller();
+                    self.controller_status = reason;
+                }
+                ServerMessage::VersionMismatch { .. } => {
+                    let reason = "協調服務與桌面程式版本不相容，請同步更新到 P2P 版本";
+                    self.stop_controller();
+                    self.controller_status = reason.into();
+                }
+                ServerMessage::DeviceStatus {
+                    online,
+                    last_seen_utc,
+                    ..
+                } => {
+                    self.controller_status = if online {
+                        "裝置在線".to_owned()
+                    } else {
+                        format!(
+                            "裝置離線，最後上線：{}",
+                            last_seen_utc.unwrap_or_else(|| "未知".to_owned())
+                        )
+                    };
+                }
+                ServerMessage::Error { message } => {
+                    self.stop_controller();
+                    self.controller_status = message;
+                }
+                ServerMessage::Pong => {
+                    let signal_rtt = self
+                        .last_ping_sent
+                        .take()
+                        .map(|sent| sent.elapsed().as_millis() as u64);
+                    if self.config.lan_mode {
+                        self.relay_rtt_ms = signal_rtt;
+                    }
+                }
+                ServerMessage::Registered { .. }
+                | ServerMessage::PeerEndpoint { .. }
+                | ServerMessage::PeerCandidate { .. }
+                | ServerMessage::SessionOffer { .. }
+                | ServerMessage::PakeMessage { .. } => {}
+            },
+            NetEvent::Binary(_) => {}
+        }
+    }
+
+    fn finish_host_pake(&mut self, session_id: &str, message: &[u8]) {
+        let Some(pake) = self.host_pake.take() else {
+            return;
+        };
+        if pake.session_id != session_id {
+            self.host_pake = Some(pake);
+            return;
+        }
+        let shared_secret = match pake.state.finish(message) {
+            Ok(secret) => secret,
+            Err(error) => {
+                self.host_status = format!("驗證失敗：{error}");
+                self.send_host_control(ClientMessage::CloseSession {
+                    session_id: session_id.to_owned(),
+                    reason: "密碼或驗證碼錯誤".to_owned(),
+                });
+                return;
+            }
+        };
+        match SecureChannel::from_shared_secret(&shared_secret, session_id, true) {
+            Ok(mut channel) => {
+                let packet = match channel.seal(session_id, &SecurePayload::AuthChallenge) {
+                    Ok(packet) => packet,
+                    Err(error) => {
+                        self.host_status = format!("建立安全工作階段失敗：{error:#}");
+                        return;
+                    }
+                };
+                self.crypto
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(session_id.to_owned(), channel);
+                if let Some(client) = &self.host_client {
+                    let _ = client
+                        .outbound
+                        .send(Outbound::Binary(encode_relay_frame(session_id, &packet)));
+                }
+                self.host_auth_deadline = Some(Instant::now() + Duration::from_secs(12));
+                self.host_status = if pake.allow_control {
+                    "驗證中…".to_owned()
+                } else {
+                    "驗證中（僅觀看）".to_owned()
+                };
+            }
+            Err(error) => self.host_status = format!("建立加密工作階段失敗：{error:#}"),
+        }
+    }
+
+    /// `payload` is `None` when a packet failed authentication.
+    fn handle_host_payload(&mut self, session_id: &str, payload: Option<SecurePayload>) {
+        match payload {
+            Some(SecurePayload::AuthConfirm) => {
+                let Some(session) = self
+                    .host_session
+                    .as_mut()
+                    .filter(|s| s.session_id == session_id)
+                else {
+                    return;
+                };
+                session.authenticated = true;
+                self.host_auth_deadline = None;
+                self.send_host_control(ClientMessage::SessionActive {
+                    session_id: session_id.to_owned(),
+                });
+            }
+            Some(_) => {}
+            None => {
+                self.send_host_control(ClientMessage::CloseSession {
+                    session_id: session_id.to_owned(),
+                    reason: "加密驗證失敗".to_owned(),
+                });
+                self.host_status = "密碼或驗證碼錯誤".to_owned();
+            }
+        }
+    }
+
+    fn handle_controller_payload(&mut self, session_id: &str, payload: Option<SecurePayload>) {
+        match payload {
+            Some(SecurePayload::AuthChallenge) => {
+                if self.send_to_host(session_id, &SecurePayload::AuthConfirm) {
+                    self.controller_authenticated = true;
+                    self.controller_status = "驗證成功，等待畫面".to_owned();
+                    if self.viewer.can_decode.load(Ordering::Relaxed) {
+                        self.send_to_host(session_id, &SecurePayload::VideoReady);
+                    }
+                }
+            }
+            Some(_) => {}
+            None => {
+                self.controller_status = "密碼或本次驗證碼錯誤".to_owned();
+                self.send_controller_control(ClientMessage::CloseSession {
+                    session_id: session_id.to_owned(),
+                    reason: "密碼或驗證碼錯誤".to_owned(),
+                });
+                self.clear_crypto(session_id);
+            }
+        }
+    }
+
+    fn store_password(&mut self) {
+        if self.new_password.chars().count() < 8 {
+            self.notice = "密碼至少需要 8 個字元".to_owned();
+            return;
+        }
+        if self.new_password != self.confirm_password {
+            self.notice = "兩次輸入的密碼不一致".to_owned();
+            return;
+        }
+        match self.config.set_password(Some(&self.new_password)) {
+            Ok(()) => {
+                self.new_password.clear();
+                self.confirm_password.clear();
+                self.notice = "密碼已更新；舊密碼立即失效".to_owned();
+            }
+            Err(error) => self.notice = format!("設定密碼失敗：{error:#}"),
+        }
+    }
+
+    fn export_diagnostics(&mut self) {
+        let source = match AppConfig::data_dir() {
+            Ok(dir) => dir.join("events.jsonl"),
+            Err(error) => {
+                self.export_status = format!("診斷檔路徑錯誤：{error:#}");
+                return;
+            }
+        };
+        if !source.exists() {
+            self.export_status = "目前沒有診斷資料".to_owned();
+            return;
+        }
+        let destination = std::env::current_dir()
+            .unwrap_or_default()
+            .join("open-mydesk-diagnostics.jsonl");
+        match std::fs::copy(&source, &destination) {
+            Ok(_) => self.export_status = format!("已匯出至 {}", destination.display()),
+            Err(error) => self.export_status = format!("匯出失敗：{error}"),
+        }
+    }
+
+    fn forward_controller_input(&mut self, ctx: &egui::Context) {
+        let Some(session_id) = self.controller_session_id.clone() else {
+            return;
+        };
+        if !self.controller_allow_control || self.controller_started_at.is_none() {
+            return;
+        }
+        let events = ctx.input(|input| input.events.clone());
+        let has_ime_event = events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::Ime(
+                    egui::ImeEvent::Preedit { .. }
+                        | egui::ImeEvent::Commit(_)
+                        | egui::ImeEvent::DeleteSurrounding { .. }
+                )
+            )
+        });
+        let has_ime_commit = events
+            .iter()
+            .any(|event| matches!(event, egui::Event::Ime(egui::ImeEvent::Commit(_))));
+        let window_focused = ctx.input(|input| input.focused);
+        let mut pointer = None;
+        for event in events {
+            // Fast mice report many positions per redraw. Only the last one
+            // before anything else happens matters.
+            if !matches!(event, egui::Event::PointerMoved(_)) {
+                self.send_pointer(pointer.take());
+            }
+            match event {
+                egui::Event::WindowFocused(focused) => {
+                    if !focused {
+                        self.ime_composing = false;
+                        self.release_controller_inputs();
+                    }
+                    self.remote_focus = focused;
+                }
+                egui::Event::PointerMoved(position) => {
+                    let inside = self.remote_rect.is_some_and(|rect| rect.contains(position));
+                    if (window_focused && inside) || !self.forwarded_mouse.is_empty() {
+                        pointer = Some(position);
+                    }
+                }
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    ..
+                } => {
+                    let mapped = match button {
+                        egui::PointerButton::Primary => Some(MouseButton::Left),
+                        egui::PointerButton::Secondary => Some(MouseButton::Right),
+                        egui::PointerButton::Middle => Some(MouseButton::Middle),
+                        _ => None,
+                    };
+                    if let Some(button) = mapped {
+                        let inside = self.remote_rect.is_some_and(|rect| rect.contains(pos));
+                        if pressed {
+                            // Elsewhere, the keyboard belongs to this window again.
+                            self.remote_focus = inside;
+                        }
+                        if inside || (!pressed && self.forwarded_mouse.contains(&button)) {
+                            if pressed {
+                                self.forwarded_mouse.insert(button);
+                                if let Some((x, y)) = self.map_remote_point(pos) {
+                                    self.send_input(InputAction::PointerMove { x, y });
+                                }
+                            } else {
+                                self.forwarded_mouse.remove(&button);
+                            }
+                            self.send_input(InputAction::MouseButton { button, pressed });
+                        }
+                    }
+                }
+                egui::Event::MouseWheel { unit, delta, .. } => {
+                    let pointer = ctx.input(|i| i.pointer.hover_pos());
+                    if pointer.is_some_and(|p| self.remote_rect.is_some_and(|r| r.contains(p))) {
+                        // A notch of a wheel is one line. Positive steps scroll
+                        // down and right on the host, the opposite of egui.
+                        self.wheel_rest -= match unit {
+                            egui::MouseWheelUnit::Point => delta / 50.0,
+                            _ => delta,
+                        };
+                        let steps = self.wheel_rest.round();
+                        if steps != egui::Vec2::ZERO {
+                            self.wheel_rest -= steps;
+                            self.send_input(InputAction::Scroll {
+                                horizontal: steps.x as i32,
+                                vertical: steps.y as i32,
+                            });
+                        }
+                    }
+                }
+                egui::Event::Ime(egui::ImeEvent::Preedit { text, .. }) => {
+                    let now_composing = !text.is_empty();
+                    if now_composing && !self.ime_composing {
+                        let focused = self.remote_focus;
+                        self.release_controller_inputs();
+                        self.remote_focus = focused;
+                    }
+                    self.ime_composing = now_composing;
+                }
+                egui::Event::Ime(egui::ImeEvent::Commit(text)) => {
+                    if !text.is_empty() && self.remote_focus {
+                        self.send_input(InputAction::Text { value: text });
+                    }
+                    self.ime_composing = false;
+                }
+                egui::Event::Ime(egui::ImeEvent::DeleteSurrounding { .. }) => {
+                    self.ime_composing = true;
+                }
+                egui::Event::Ime(_) => {}
+                egui::Event::Text(text)
+                    if !text.is_empty()
+                        && !has_ime_commit
+                        && !self.ime_composing
+                        && self.remote_focus =>
+                {
+                    self.send_input(InputAction::Text { value: text });
+                }
+                egui::Event::Paste(text) if self.remote_focus => {
+                    // Text typed while Ctrl is down would count as shortcuts.
+                    self.forward_modifier_changes(egui::Modifiers::NONE);
+                    self.send_input(InputAction::Text { value: text });
+                }
+                // These arrive instead of the keys that were pressed.
+                egui::Event::Copy if self.remote_focus => self.send_shortcut(0x43),
+                egui::Event::Cut if self.remote_focus => self.send_shortcut(0x58),
+                egui::Event::Key {
+                    key,
+                    pressed,
+                    modifiers,
+                    ..
+                } => {
+                    if let Some(vk) = key_to_vk(key) {
+                        if is_modifier_vk(vk) {
+                            continue;
+                        }
+                        // Whatever else happens, no key may stay held down.
+                        if !pressed {
+                            if self.forwarded_keys.remove(&vk) {
+                                self.send_input(InputAction::Key {
+                                    virtual_key: vk,
+                                    pressed: false,
+                                });
+                            }
+                            continue;
+                        }
+                        if self.ime_composing || has_ime_event || !self.remote_focus {
+                            continue;
+                        }
+                        let text_key = is_text_key(key);
+                        let shortcut = modifiers.ctrl || modifiers.alt || modifiers.command;
+                        if text_key && !shortcut {
+                            continue;
+                        }
+                        // Sent again while held: injected keys do not repeat.
+                        self.forwarded_keys.insert(vk);
+                        self.send_input(InputAction::Key {
+                            virtual_key: vk,
+                            pressed: true,
+                        });
+                    }
+                }
+                egui::Event::ModifiersChanged(modifiers) => {
+                    if self.ime_composing || has_ime_event || !self.remote_focus {
+                        continue;
+                    }
+                    self.forward_modifier_changes(modifiers);
+                }
+                _ => {}
+            }
+        }
+        self.send_pointer(pointer);
+        if !self.ime_composing {
+            self.local_ime_text.clear();
+        }
+        if self.controller_started_at.is_some()
+            && self
+                .last_ping_sent
+                .is_none_or(|t| t.elapsed() > Duration::from_secs(2))
+        {
+            self.send_controller_control(ClientMessage::Ping);
+            self.last_ping_sent = Some(Instant::now());
+        }
+        let _ = session_id;
+    }
+
+    fn send_shortcut(&mut self, virtual_key: u16) {
+        let modifiers = self.forwarded_modifiers;
+        self.forward_modifier_changes(egui::Modifiers::CTRL);
+        for pressed in [true, false] {
+            self.send_input(InputAction::Key {
+                virtual_key,
+                pressed,
+            });
+        }
+        self.forward_modifier_changes(modifiers);
+    }
+
+    fn send_pointer(&mut self, position: Option<Pos2>) {
+        if let Some((x, y)) = position.and_then(|p| self.map_remote_point(p)) {
+            self.send_input(InputAction::PointerMove { x, y });
+        }
+    }
+
+    fn map_remote_point(&self, point: Pos2) -> Option<(u32, u32)> {
+        let rect = self.remote_rect?;
+        let desktop = lock(&self.viewer.screen).desktop;
+        if rect.width() <= 0.0 || rect.height() <= 0.0 || desktop.0 == 0 || desktop.1 == 0 {
+            return None;
+        }
+        let x = ((point.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
+        let y = ((point.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+        Some((
+            (x * desktop.0.saturating_sub(1) as f32).round() as u32,
+            (y * desktop.1.saturating_sub(1) as f32).round() as u32,
+        ))
+    }
+
+    fn forward_modifier_changes(&mut self, modifiers: egui::Modifiers) {
+        for (vk, current, previous) in [
+            (0x11, modifiers.ctrl, self.forwarded_modifiers.ctrl),
+            (0x10, modifiers.shift, self.forwarded_modifiers.shift),
+            (0x12, modifiers.alt, self.forwarded_modifiers.alt),
+        ] {
+            if current != previous {
+                let pressed = current;
+                if pressed {
+                    self.forwarded_keys.insert(vk);
+                } else {
+                    self.forwarded_keys.remove(&vk);
+                }
+                self.send_input(InputAction::Key {
+                    virtual_key: vk,
+                    pressed,
+                });
+            }
+        }
+        self.forwarded_modifiers = modifiers;
+    }
+
+    fn send_input(&mut self, action: InputAction) {
+        let Some(session_id) = self.controller_session_id.clone() else {
+            return;
+        };
+        self.send_to_host(&session_id, &SecurePayload::Input(action));
+    }
+
+    fn send_to_host(&self, session_id: &str, payload: &SecurePayload) -> bool {
+        self.controller_client.as_ref().is_some_and(|client| {
+            media::send_payload(&self.crypto, &client.outbound, session_id, payload)
+        })
+    }
+
+    fn release_controller_inputs(&mut self) {
+        let Some(session_id) = self.controller_session_id.clone() else {
+            self.forwarded_keys.clear();
+            self.forwarded_mouse.clear();
+            self.forwarded_modifiers = egui::Modifiers::default();
+            return;
+        };
+        let keys = std::mem::take(&mut self.forwarded_keys);
+        for virtual_key in keys {
+            let _ = self.send_input(InputAction::Key {
+                virtual_key,
+                pressed: false,
+            });
+        }
+        let buttons = std::mem::take(&mut self.forwarded_mouse);
+        for button in buttons {
+            let _ = self.send_input(InputAction::MouseButton {
+                button,
+                pressed: false,
+            });
+        }
+        self.forwarded_modifiers = egui::Modifiers::default();
+        self.remote_focus = false;
+        let _ = session_id;
+    }
+
+    /// Nothing can be shown or controlled once Windows Remote Desktop takes the
+    /// session away from the screen, so that counts as a disconnect.
+    fn end_if_remote_desktop_took_over(&mut self, in_remote_desktop: bool, screen: bool) {
+        let Some(session) = &mut self.host_session else {
+            return;
+        };
+        if screen {
+            session.screen_lost = None;
+        }
+        if !in_remote_desktop {
+            return;
+        }
+        // An administrator prompt hides the screen for a moment, too.
+        let lost = !screen
+            && session
+                .screen_lost
+                .get_or_insert_with(Instant::now)
+                .elapsed()
+                > Duration::from_secs(3);
+        if session.in_remote_desktop && !lost {
+            return;
+        }
+        let id = session.session_id.clone();
+        self.send_host_control(ClientMessage::CloseSession {
+            session_id: id.clone(),
+            reason: REMOTE_DESKTOP_REASON.to_owned(),
+        });
+        self.host_auth_deadline = None;
+        self.host_pake = None;
+        self.host_code = None;
+        self.finish_host_session(&id, "由 Windows 遠端桌面接手");
+    }
+
+    fn expire_pending_auth(&mut self) {
+        if self
+            .host_auth_deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            if let Some(session) = self.host_session.as_ref() {
+                let id = session.session_id.clone();
+                self.send_host_control(ClientMessage::CloseSession {
+                    session_id: id.clone(),
+                    reason: "驗證逾時".to_owned(),
+                });
+                self.finish_host_session(&id, "驗證逾時");
+            }
+            self.host_auth_deadline = None;
+            self.host_pake = None;
+        }
+        self.prune_auth_failures();
+    }
+
+    fn prune_auth_failures(&mut self) {
+        let cutoff = Instant::now() - Duration::from_secs(60);
+        while self
+            .auth_failures
+            .front()
+            .is_some_and(|time| *time < cutoff)
+        {
+            self.auth_failures.pop_front();
+        }
+    }
+
+    fn finish_host_session(&mut self, session_id: &str, result: &str) {
+        lock(&self.host_media.input).revoke();
+        let duration = self
+            .host_session
+            .as_ref()
+            .filter(|session| session.session_id == session_id)
+            .and_then(|session| session.started_at.map(|start| start.elapsed()));
+        if self.host_auth_deadline.is_some()
+            && self.host_session.as_ref().is_some_and(|session| {
+                session.session_id == session_id && session.started_at.is_none()
+            })
+        {
+            self.auth_failures.push_back(Instant::now());
+        }
+        if let Some(session) = self.host_session.take() {
+            if session.session_id == session_id {
+                let _ = audit::log_event(
+                    self.config.device_id.as_deref(),
+                    Some(session_id),
+                    &session.controller_name,
+                    result,
+                    duration,
+                );
+            } else {
+                self.host_session = Some(session);
+            }
+        }
+        *lock(&self.host_media.session) = None;
+        self.host_pake = None;
+        self.host_code = None;
+        self.host_auth_deadline = None;
+        self.clear_crypto(session_id);
+    }
+
+    fn clear_crypto(&mut self, session_id: &str) {
+        self.crypto
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(session_id);
+    }
+
+    fn clear_crypto_for_controller(&mut self) {
+        if let Some(id) = self.controller_session_id.clone() {
+            self.clear_crypto(&id);
+        }
+    }
+
+    fn send_host_control(&self, message: ClientMessage) {
+        if let Some(client) = &self.host_client {
+            let _ = client.outbound.send(Outbound::Control(message));
+        }
+    }
+
+    fn send_controller_control(&self, message: ClientMessage) {
+        if let Some(client) = &self.controller_client {
+            let _ = client.outbound.send(Outbound::Control(message));
+        }
+    }
+
+    fn maybe_ping(&mut self) {
+        if self.controller_started_at.is_some()
+            && self
+                .last_ping_sent
+                .is_none_or(|sent| sent.elapsed() > Duration::from_secs(2))
+        {
+            self.send_controller_control(ClientMessage::Ping);
+            self.last_ping_sent = Some(Instant::now());
+        }
+    }
+}
+
+impl eframe::App for RemoteDeskApp {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        ui::clear_color()
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.poll_network(&ctx);
+        self.poll_login();
+        self.refresh_computer_status();
+        self.draw(ui);
+        if self.page != Page::Control {
+            self.release_controller_inputs();
+        }
+        ctx.request_repaint_after(Duration::from_millis(100));
+    }
+}
+
+impl Drop for RemoteDeskApp {
+    fn drop(&mut self) {
+        if let Some(monitor) = self.computers.monitor.take() {
+            let _ = monitor.outbound.send(Outbound::Stop);
+        }
+        self.login.cancel.store(true, Ordering::Relaxed);
+        self.host_media.shutdown.store(true, Ordering::Relaxed);
+        *lock(&self.host_media.session) = None;
+        *lock(&self.host_media.outbound) = None;
+        self.release_controller_inputs();
+        lock(&self.host_media.input).revoke();
+        if let Some(client) = self.host_client.take() {
+            let _ = client.outbound.send(Outbound::Stop);
+        }
+        if let Some(client) = self.controller_client.take() {
+            let _ = client.outbound.send(Outbound::Stop);
+        }
+    }
+}
+
+fn drain_events<T>(receiver: &std::sync::mpsc::Receiver<T>) -> Vec<T> {
+    let mut events = Vec::new();
+    for _ in 0..256 {
+        match receiver.try_recv() {
+            Ok(event) => events.push(event),
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+        }
+    }
+    events
+}
+
+fn pake_identities(session_id: &str, device_id: &str) -> (Vec<u8>, Vec<u8>) {
+    (
+        format!("RemoteDesk controller session {session_id}").into_bytes(),
+        format!("RemoteDesk host device {device_id}").into_bytes(),
+    )
+}
+
+fn video_settings(config: &AppConfig) -> VideoSettings {
+    VideoSettings {
+        max_height: config.video_height,
+        fps: config.video_fps.clamp(10, 144),
+    }
+}
+
+fn is_modifier_vk(vk: u16) -> bool {
+    matches!(vk, 0x10 | 0x11 | 0x12 | 0x5B | 0x5C | 0xA0..=0xA5)
+}
+
+fn is_text_key(key: egui::Key) -> bool {
+    matches!(
+        key,
+        egui::Key::A
+            | egui::Key::B
+            | egui::Key::C
+            | egui::Key::D
+            | egui::Key::E
+            | egui::Key::F
+            | egui::Key::G
+            | egui::Key::H
+            | egui::Key::I
+            | egui::Key::J
+            | egui::Key::K
+            | egui::Key::L
+            | egui::Key::M
+            | egui::Key::N
+            | egui::Key::O
+            | egui::Key::P
+            | egui::Key::Q
+            | egui::Key::R
+            | egui::Key::S
+            | egui::Key::T
+            | egui::Key::U
+            | egui::Key::V
+            | egui::Key::W
+            | egui::Key::X
+            | egui::Key::Y
+            | egui::Key::Z
+            | egui::Key::Num0
+            | egui::Key::Num1
+            | egui::Key::Num2
+            | egui::Key::Num3
+            | egui::Key::Num4
+            | egui::Key::Num5
+            | egui::Key::Num6
+            | egui::Key::Num7
+            | egui::Key::Num8
+            | egui::Key::Num9
+            | egui::Key::Space
+            | egui::Key::Comma
+            | egui::Key::Period
+            | egui::Key::Minus
+            | egui::Key::Equals
+            | egui::Key::Semicolon
+            | egui::Key::Slash
+            | egui::Key::Backslash
+            | egui::Key::Quote
+            | egui::Key::Backtick
+            | egui::Key::OpenBracket
+            | egui::Key::CloseBracket
+    )
+}
+
+fn key_to_vk(key: egui::Key) -> Option<u16> {
+    use egui::Key;
+    Some(match key {
+        Key::ArrowUp => 0x26,
+        Key::ArrowDown => 0x28,
+        Key::ArrowLeft => 0x25,
+        Key::ArrowRight => 0x27,
+        Key::Escape => 0x1B,
+        Key::Tab => 0x09,
+        Key::Backspace => 0x08,
+        Key::Enter => 0x0D,
+        Key::Space => 0x20,
+        Key::Insert => 0x2D,
+        Key::Delete => 0x2E,
+        Key::Home => 0x24,
+        Key::End => 0x23,
+        Key::PageUp => 0x21,
+        Key::PageDown => 0x22,
+        Key::Num0 => 0x30,
+        Key::Num1 => 0x31,
+        Key::Num2 => 0x32,
+        Key::Num3 => 0x33,
+        Key::Num4 => 0x34,
+        Key::Num5 => 0x35,
+        Key::Num6 => 0x36,
+        Key::Num7 => 0x37,
+        Key::Num8 => 0x38,
+        Key::Num9 => 0x39,
+        Key::A => 0x41,
+        Key::B => 0x42,
+        Key::C => 0x43,
+        Key::D => 0x44,
+        Key::E => 0x45,
+        Key::F => 0x46,
+        Key::G => 0x47,
+        Key::H => 0x48,
+        Key::I => 0x49,
+        Key::J => 0x4A,
+        Key::K => 0x4B,
+        Key::L => 0x4C,
+        Key::M => 0x4D,
+        Key::N => 0x4E,
+        Key::O => 0x4F,
+        Key::P => 0x50,
+        Key::Q => 0x51,
+        Key::R => 0x52,
+        Key::S => 0x53,
+        Key::T => 0x54,
+        Key::U => 0x55,
+        Key::V => 0x56,
+        Key::W => 0x57,
+        Key::X => 0x58,
+        Key::Y => 0x59,
+        Key::Z => 0x5A,
+        Key::F1 => 0x70,
+        Key::F2 => 0x71,
+        Key::F3 => 0x72,
+        Key::F4 => 0x73,
+        Key::F5 => 0x74,
+        Key::F6 => 0x75,
+        Key::F7 => 0x76,
+        Key::F8 => 0x77,
+        Key::F9 => 0x78,
+        Key::F10 => 0x79,
+        Key::F11 => 0x7A,
+        Key::F12 => 0x7B,
+        Key::ShiftLeft => 0xA0,
+        Key::ShiftRight => 0xA1,
+        Key::ControlLeft => 0xA2,
+        Key::ControlRight => 0xA3,
+        Key::AltLeft => 0xA4,
+        Key::AltRight => 0xA5,
+        Key::SuperLeft => 0x5B,
+        Key::SuperRight => 0x5C,
+        Key::Colon | Key::Semicolon => 0xBA,
+        Key::Equals | Key::Plus => 0xBB,
+        Key::Comma => 0xBC,
+        Key::Minus => 0xBD,
+        Key::Period => 0xBE,
+        Key::Slash | Key::Questionmark => 0xBF,
+        Key::Backtick => 0xC0,
+        Key::IntlBackslash => 0xE2,
+        Key::OpenBracket | Key::OpenCurlyBracket => 0xDB,
+        Key::Backslash | Key::Pipe => 0xDC,
+        Key::CloseBracket | Key::CloseCurlyBracket => 0xDD,
+        Key::Quote => 0xDE,
+        _ => return None,
+    })
+}
+
+fn main() -> eframe::Result {
+    let image = image::load_from_memory(include_bytes!("../assets/open-mydesk-icon.png"))
+        .expect("embedded application icon")
+        .into_rgba8();
+    let (width, height) = image.dimensions();
+    let icon = egui::IconData {
+        rgba: image.into_raw(),
+        width,
+        height,
+    };
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_icon(icon)
+            .with_inner_size([1120.0, 760.0])
+            .with_min_inner_size([860.0, 560.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Open-MyDesk",
+        options,
+        Box::new(|cc| {
+            ui::configure_theme(&cc.egui_ctx);
+            configure_chinese_font(&cc.egui_ctx);
+            Ok(Box::new(RemoteDeskApp::load(cc.egui_ctx.clone())))
+        }),
+    )
+}
+
+fn configure_chinese_font(ctx: &egui::Context) {
+    let windows = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
+    let font_dir = std::path::PathBuf::from(windows).join("Fonts");
+    for name in ["msjh.ttc", "msyh.ttc", "simsun.ttc"] {
+        if let Ok(bytes) = std::fs::read(font_dir.join(name)) {
+            let mut fonts = egui::FontDefinitions::default();
+            fonts.font_data.insert(
+                "windows_cjk".to_owned(),
+                egui::FontData::from_owned(bytes).into(),
+            );
+            for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                fonts
+                    .families
+                    .entry(family)
+                    .or_default()
+                    .push("windows_cjk".to_owned());
+            }
+            ctx.set_fonts(fonts);
+            break;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, ImeEvent, Key, Modifiers, MouseWheelUnit, PointerButton, vec2};
+    use remotedesk::protocol::split_relay_frame;
+
+    struct Viewer {
+        app: RemoteDeskApp,
+        ctx: egui::Context,
+        host: SecureChannel,
+        sent: tokio::sync::mpsc::UnboundedReceiver<Outbound>,
+        time: f64,
+    }
+
+    impl Viewer {
+        /// A controlling session that shows a 1920x1080 desktop.
+        fn new() -> Self {
+            let data = std::env::temp_dir().join(format!("remotedesk-{}", Uuid::new_v4()));
+            // SAFETY: the only test that changes the environment or loads settings.
+            unsafe { std::env::set_var("REMOTEDESK_DATA", data) };
+            let ctx = egui::Context::default();
+            let mut app = RemoteDeskApp::load(ctx.clone());
+            let (outbound, sent) = tokio::sync::mpsc::unbounded_channel();
+            let (_, events) = std::sync::mpsc::channel();
+            app.controller_client = Some(AppClient { outbound, events });
+            let session = Uuid::new_v4().to_string();
+            let channel = |host| SecureChannel::from_shared_secret(b"secret", &session, host);
+            lock(&app.crypto).insert(session.clone(), channel(false).unwrap());
+            let host = channel(true).unwrap();
+            app.controller_session_id = Some(session);
+            app.controller_allow_control = true;
+            app.controller_started_at = Some(Instant::now());
+            lock(&app.viewer.screen).desktop = (1920, 1080);
+            let mut viewer = Self {
+                app,
+                ctx,
+                host,
+                sent,
+                time: 0.0,
+            };
+            viewer.frame(vec![Event::WindowFocused(true)]);
+            viewer.frame(vec![]);
+            viewer
+        }
+
+        /// Draws one frame and returns what the host would receive.
+        fn frame(&mut self, events: Vec<Event>) -> Vec<String> {
+            self.time += 1.0 / 60.0;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 800.0))),
+                time: Some(self.time),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            let app = &mut self.app;
+            let ctx = self.ctx.clone();
+            let mut output = self.ctx.run_ui(input, |ui| app.draw_session(ui, &ctx));
+            output.textures_delta.clear();
+            let mut received = Vec::new();
+            while let Ok(message) = self.sent.try_recv() {
+                if let Outbound::Binary(frame) = message {
+                    let (session, packet) = split_relay_frame(&frame).unwrap();
+                    if let SecurePayload::Input(action) = self.host.open(session, packet).unwrap() {
+                        received.push(format!("{action:?}"));
+                    }
+                }
+            }
+            received
+        }
+
+        fn button(&mut self, pos: Pos2, button: PointerButton, pressed: bool) -> Vec<String> {
+            let modifiers = Modifiers::NONE;
+            self.frame(vec![Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers,
+            }])
+        }
+    }
+
+    fn key(key: Key, pressed: bool) -> Event {
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    fn wheel(lines: f32) -> Event {
+        Event::MouseWheel {
+            unit: MouseWheelUnit::Line,
+            delta: vec2(0.0, lines),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    fn move_to(x: u32, y: u32) -> String {
+        format!("PointerMove {{ x: {x}, y: {y} }}")
+    }
+
+    fn text(value: &str) -> String {
+        format!("Text {{ value: {value:?} }}")
+    }
+
+    fn key_sent(virtual_key: u16, pressed: bool) -> String {
+        format!("Key {{ virtual_key: {virtual_key}, pressed: {pressed} }}")
+    }
+
+    /// Enter, Tab and a Chinese composition once ended control of the host.
+    #[test]
+    fn control_survives_every_kind_of_input() {
+        let mut viewer = Viewer::new();
+        let center = viewer.app.remote_rect.unwrap().center();
+        let still_controls = |viewer: &mut Viewer| {
+            let typed = viewer.frame(vec![Event::Text("a".into())]);
+            assert_eq!(typed, [text("a")]);
+            let moved = viewer.frame(vec![Event::PointerMoved(center)]);
+            assert_eq!(moved, [move_to(960, 540)]);
+        };
+        still_controls(&mut viewer); // without a click first
+
+        let down = viewer.button(center, PointerButton::Primary, true);
+        let left = |pressed| format!("MouseButton {{ button: Left, pressed: {pressed} }}");
+        assert_eq!(down, [move_to(960, 540), left(true)]);
+        let up = viewer.button(center, PointerButton::Primary, false);
+        assert_eq!(up, [left(false)]);
+        still_controls(&mut viewer);
+
+        for (name, code) in [
+            (Key::Enter, 0x0D),
+            (Key::Tab, 0x09),
+            (Key::Escape, 0x1B),
+            (Key::ArrowUp, 0x26),
+            (Key::ArrowLeft, 0x25),
+        ] {
+            // Twice, as while the key is held.
+            for pressed in [true, true, false] {
+                let sent = viewer.frame(vec![key(name, pressed)]);
+                assert_eq!(sent, [key_sent(code, pressed)]);
+            }
+            still_controls(&mut viewer);
+        }
+
+        let sent = viewer.frame(vec![wheel(1.0)]);
+        assert_eq!(sent, ["Scroll { horizontal: 0, vertical: -1 }"]);
+
+        let composing = Event::Ime(ImeEvent::Preedit {
+            text: "ㄋ".into(),
+            active_range_chars: None,
+        });
+        assert!(viewer.frame(vec![composing]).is_empty());
+        let commit = Event::Ime(ImeEvent::Commit("你".into()));
+        assert_eq!(viewer.frame(vec![commit]), [text("你")]);
+        still_controls(&mut viewer);
+
+        let copied = viewer.frame(vec![Event::Copy]);
+        let ctrl_c = [(0x11, true), (0x43, true), (0x43, false), (0x11, false)];
+        assert_eq!(
+            copied,
+            ctrl_c.map(|(code, pressed)| key_sent(code, pressed))
+        );
+    }
+
+    #[test]
+    fn windows_remote_desktop_ends_the_hosted_session() {
+        let hosting = |in_remote_desktop| {
+            let mut viewer = Viewer::new();
+            viewer.app.host_client = viewer.app.controller_client.take();
+            viewer.app.host_session = Some(HostSession {
+                session_id: "session".into(),
+                controller_name: "test".into(),
+                allow_control: true,
+                started_at: Some(Instant::now()),
+                authenticated: true,
+                in_remote_desktop,
+                screen_lost: None,
+            });
+            viewer
+        };
+        let ended = |viewer: &mut Viewer| {
+            let told = matches!(
+                viewer.sent.try_recv(),
+                Ok(Outbound::Control(ClientMessage::CloseSession { reason, .. }))
+                    if reason == REMOTE_DESKTOP_REASON
+            );
+            assert_eq!(told, viewer.app.host_session.is_none());
+            told
+        };
+
+        // Taken over from the physical screen.
+        let mut viewer = hosting(false);
+        viewer.app.end_if_remote_desktop_took_over(false, true);
+        // A lock screen without Remote Desktop only pauses the session.
+        viewer.app.end_if_remote_desktop_took_over(false, false);
+        assert!(!ended(&mut viewer));
+        viewer.app.end_if_remote_desktop_took_over(true, true);
+        assert!(ended(&mut viewer));
+
+        // Started inside Remote Desktop, whose window is then closed.
+        let mut viewer = hosting(true);
+        viewer.app.end_if_remote_desktop_took_over(true, true);
+        viewer.app.end_if_remote_desktop_took_over(true, false);
+        assert!(!ended(&mut viewer));
+        let session = viewer.app.host_session.as_mut().unwrap();
+        *session.screen_lost.as_mut().unwrap() -= Duration::from_secs(4);
+        viewer.app.end_if_remote_desktop_took_over(true, false);
+        assert!(ended(&mut viewer));
+    }
+
+    #[test]
+    fn keyboard_stays_local_outside_the_picture_or_window() {
+        let mut viewer = Viewer::new();
+        let typed = || vec![Event::Text("a".into())];
+        let toolbar = Pos2::new(300.0, 10.0);
+        assert!(!viewer.app.remote_rect.unwrap().contains(toolbar));
+        viewer.button(toolbar, PointerButton::Primary, true);
+        viewer.button(toolbar, PointerButton::Primary, false);
+        assert!(viewer.frame(typed()).is_empty());
+
+        // A key held while the window loses the focus is let go of.
+        viewer.frame(vec![Event::WindowFocused(true)]);
+        viewer.frame(vec![key(Key::Enter, true)]);
+        let sent = viewer.frame(vec![Event::WindowFocused(false)]);
+        assert_eq!(sent, [key_sent(0x0D, false)]);
+        assert!(viewer.frame(typed()).is_empty());
+    }
+}

@@ -1,0 +1,68 @@
+# src/main.rs
+
+- media · module · L34-L34 — mod media;
+- ui · module · L35-L35 — mod ui;
+- SharedCrypto · type · L39-L39 — type SharedCrypto = Arc<Mutex<HashMap<String, SecureChannel>>>;
+- Page · enum · L42-L46 — enum Page
+- Presence · struct · L48-L52 — struct Presence
+- ComputersUi · struct · L54-L64 — struct ComputersUi
+- new · function · L67-L85 — fn new() -> Self
+- LoginResult · enum · L88-L91 — enum LoginResult
+- LoginUi · struct · L93-L104 — struct LoginUi
+- new · function · L107-L124 — fn new() -> Self
+- PendingOffer · struct · L128-L131 — struct PendingOffer
+- HostPake · struct · L133-L137 — struct HostPake
+- ControllerReady · struct · L139-L143 — struct ControllerReady
+- HostSession · struct · L145-L151 — struct HostSession
+- RemoteDeskApp · struct · L153-L202 — struct RemoteDeskApp
+- network_scope · function · L205-L214 — fn network_scope(&self) -> String
+- refresh_computer_status · function · L216-L318 — fn refresh_computer_status(&mut self)
+- begin_login · function · L320-L359 — fn begin_login(&mut self, google: bool, reset: bool, ctx: &egui::Context)
+- poll_login · function · L361-L389 — fn poll_login(&mut self)
+- sign_out · function · L391-L406 — fn sign_out(&mut self)
+- load · function · L408-L476 — fn load(ctx: egui::Context) -> Self
+- save_config · function · L478-L483 — fn save_config(&mut self)
+- start_host · function · L485-L531 — fn start_host(&mut self)
+- stop_host · function · L533-L555 — fn stop_host(&mut self)
+- start_controller · function · L557-L610 — fn start_controller(&mut self)
+- stop_controller · function · L612-L633 — fn stop_controller(&mut self)
+- serve · function · L635-L642 — fn serve(&mut self, client: ClientHandle)
+- clear_remote_screen · function · L644-L649 — fn clear_remote_screen(&mut self)
+- start_host_auth · function · L651-L717 — fn start_host_auth(&mut self, offer: PendingOffer, allow_control: bool)
+- reject_offer · function · L719-L734 — fn reject_offer(&mut self, session_id: &str, reason: &str)
+- authenticate_controller · function · L736-L783 — fn authenticate_controller(&mut self)
+- poll_network · function · L785-L835 — fn poll_network(&mut self, ctx: &egui::Context)
+- handle_host_event · function · L837-L996 — fn handle_host_event(&mut self, ctx: &egui::Context, event: NetEvent)
+- handle_controller_event · function · L998-L1146 — fn handle_controller_event(&mut self, event: NetEvent)
+- finish_host_pake · function · L1148-L1194 — fn finish_host_pake(&mut self, session_id: &str, message: &[u8])
+- handle_host_payload · function · L1197-L1222 — fn handle_host_payload(&mut self, session_id: &str, payload: Option<SecurePayload>)
+- handle_controller_payload · function · L1224-L1245 — fn handle_controller_payload(&mut self, session_id: &str, payload: Option<SecurePayload>)
+- store_password · function · L1247-L1264 — fn store_password(&mut self)
+- export_diagnostics · function · L1266-L1285 — fn export_diagnostics(&mut self)
+- forward_controller_input · function · L1287-L1452 — fn forward_controller_input(&mut self, ctx: &egui::Context)
+- local_ime_focused · function · L1454-L1458 — fn local_ime_focused(&self) -> bool
+- send_pointer · function · L1460-L1464 — fn send_pointer(&mut self, position: Option<Pos2>)
+- map_remote_point · function · L1466-L1478 — fn map_remote_point(&self, point: Pos2) -> Option<(u32, u32)>
+- forward_modifier_changes · function · L1480-L1500 — fn forward_modifier_changes(&mut self, modifiers: egui::Modifiers)
+- send_input · function · L1502-L1507 — fn send_input(&mut self, action: InputAction)
+- send_to_host · function · L1509-L1513 — fn send_to_host(&self, session_id: &str, payload: &SecurePayload) -> bool
+- release_controller_inputs · function · L1515-L1539 — fn release_controller_inputs(&mut self)
+- expire_pending_auth · function · L1541-L1558 — fn expire_pending_auth(&mut self)
+- prune_auth_failures · function · L1560-L1569 — fn prune_auth_failures(&mut self)
+- finish_host_session · function · L1571-L1603 — fn finish_host_session(&mut self, session_id: &str, result: &str)
+- clear_crypto · function · L1605-L1610 — fn clear_crypto(&mut self, session_id: &str)
+- clear_crypto_for_controller · function · L1612-L1616 — fn clear_crypto_for_controller(&mut self)
+- send_host_control · function · L1618-L1622 — fn send_host_control(&self, message: ClientMessage)
+- send_controller_control · function · L1624-L1628 — fn send_controller_control(&self, message: ClientMessage)
+- maybe_ping · function · L1630-L1639 — fn maybe_ping(&mut self)
+- clear_color · function · L1643-L1645 — fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4]
+- ui · function · L1647-L1657 — fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame)
+- drop · function · L1661-L1677 — fn drop(&mut self)
+- drain_events · function · L1680-L1689 — fn drain_events<T>(receiver: &std::sync::mpsc::Receiver<T>) -> Vec<T>
+- pake_identities · function · L1691-L1696 — fn pake_identities(session_id: &str, device_id: &str) -> (Vec<u8>, Vec<u8>)
+- video_settings · function · L1698-L1703 — fn video_settings(config: &AppConfig) -> VideoSettings
+- is_modifier_vk · function · L1705-L1707 — fn is_modifier_vk(vk: u16) -> bool
+- is_text_key · function · L1709-L1761 — fn is_text_key(key: egui::Key) -> bool
+- key_to_vk · function · L1763-L1851 — fn key_to_vk(key: egui::Key) -> Option<u16>
+- main · function · L1853-L1869 — fn main() -> eframe::Result
+- configure_chinese_font · function · L1871-L1892 — fn configure_chinese_font(ctx: &egui::Context)

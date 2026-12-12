@@ -1,0 +1,84 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Open-MyDesk MSI authoring (WiX Toolset v5).
+
+  Builds an installer that places both executables under
+  "Program Files\Open-MyDesk" and adds Start Menu shortcuts. It deliberately
+  does NOT create any data directory: the application keeps its per-user
+  settings and logs in %APPDATA%\RemoteDesk (writable even though the program
+  files are not), so every Windows user on the machine gets an independent
+  database. For a self-contained copy-anywhere install, use the portable ZIP
+  (scripts\make-portable.ps1) instead of this MSI.
+
+  Build:  scripts\build-msi.ps1   (see that script for the one-time
+          "dotnet tool install --global wix" prerequisite).
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+      Name="Open-MyDesk"
+      Manufacturer="Open-MyDesk"
+      Version="0.1.0.0"
+      UpgradeCode="7C1D5E8A-2B3F-4A6D-9E1C-5F7A8B9C0D1E"
+      Scope="perMachine">
+
+    <MajorUpgrade
+        DowngradeErrorMessage="A newer version of Open-MyDesk is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Icon Id="AppIcon" SourceFile="assets\open-mydesk.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon" />
+
+    <!-- Program files -->
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Open-MyDesk">
+        <Component Id="MainExe" Bitness="always64">
+          <File Id="MainExeFile"
+                Name="Open-MyDesk.exe"
+                Source="target\release\open-mydesk.exe"
+                KeyPath="yes" />
+        </Component>
+        <Component Id="ServerExe" Bitness="always64">
+          <File Id="ServerExeFile"
+                Name="Open-MyDesk-Server.exe"
+                Source="target\release\open-mydesk-server.exe"
+                KeyPath="yes" />
+        </Component>
+        <Component Id="Docs" Bitness="always64">
+          <File Id="README.md" Source="README.md" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <!-- Start Menu shortcuts -->
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="AppShortcutFolder" Name="Open-MyDesk">
+        <Component Id="Shortcuts" Bitness="always64">
+          <Shortcut Id="AppShortcut"
+                    Name="Open-MyDesk"
+                    Description="Open-MyDesk remote desktop"
+                    Icon="AppIcon"
+                    Target="[INSTALLFOLDER]Open-MyDesk.exe"
+                    WorkingDirectory="INSTALLFOLDER" />
+          <Shortcut Id="ServerShortcut"
+                    Name="Open-MyDesk Relay Server"
+                    Description="Open-MyDesk relay server"
+                    Target="[INSTALLFOLDER]Open-MyDesk-Server.exe"
+                    WorkingDirectory="INSTALLFOLDER" />
+          <RemoveFolder Id="RemoveAppShortcutFolder" On="uninstall" />
+          <RegistryValue Root="HKCU"
+                         Key="Software\Open-MyDesk"
+                         Name="installed"
+                         Type="integer"
+                         Value="1"
+                         KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <Feature Id="Main" Title="Open-MyDesk" Level="1">
+      <ComponentRef Id="MainExe" />
+      <ComponentRef Id="ServerExe" />
+      <ComponentRef Id="Docs" />
+      <ComponentRef Id="Shortcuts" />
+    </Feature>
+  </Package>
+</Wix>

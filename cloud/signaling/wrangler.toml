@@ -1,0 +1,13 @@
+name = "open-mydesk-signaling"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+workers_dev = true
+
+[[durable_objects.bindings]]
+name = "HUB"
+class_name = "SignalingHub"
+
+# SQLite-backed objects are the kind included in the free plan.
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SignalingHub"]
