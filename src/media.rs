@@ -529,6 +529,7 @@ impl RemoteScreen {
 #[derive(Default)]
 pub struct ViewerMedia {
     pub screen: Mutex<RemoteScreen>,
+    pub thumbnail: Mutex<Option<Vec<u8>>>,
     /// Set once this computer is known to decode video.
     pub can_decode: AtomicBool,
 }
@@ -553,6 +554,7 @@ impl ViewerMedia {
             };
             this.can_decode.store(decoder.is_some(), Ordering::Relaxed);
             let mut spare = Picture::default();
+            let mut last_thumbnail: Option<Instant> = None;
             move |session: &str, packet: &[u8]| {
                 let opened = lock(&crypto).get_mut(session)?.open_bytes(session, packet);
                 let message = match opened {
@@ -564,6 +566,22 @@ impl ViewerMedia {
                             jpeg_base64,
                         }) => {
                             this.show_jpeg((width, height), &jpeg_base64);
+                            if !lock(&this.screen).blocked
+                                && last_thumbnail
+                                    .is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
+                            {
+                                if let Some(jpeg) = STANDARD
+                                    .decode(&jpeg_base64)
+                                    .ok()
+                                    .and_then(|bytes| image::load_from_memory(&bytes).ok())
+                                    .and_then(|image| {
+                                        encode_thumbnail(image.thumbnail(320, 180).to_rgb8())
+                                    })
+                                {
+                                    *lock(&this.thumbnail) = Some(jpeg);
+                                    last_thumbnail = Some(Instant::now());
+                                }
+                            }
                             repaint.request_repaint();
                             return None;
                         }
@@ -573,7 +591,10 @@ impl ViewerMedia {
                     },
                     Err(_) => return Some(AppEvent::Payload(session.to_owned(), None)),
                 };
-                if message.first().is_some_and(|kind| *kind >= share::FIRST_KIND) {
+                if message
+                    .first()
+                    .is_some_and(|kind| *kind >= share::FIRST_KIND)
+                {
                     if let Some(name) = share::parse_hello(&message) {
                         return Some(AppEvent::Hello(session.to_owned(), name));
                     }
@@ -591,6 +612,15 @@ impl ViewerMedia {
                         match decoder.as_mut()?.decode(data, size, &mut spare) {
                             Ok(true) => {
                                 let mut screen = lock(&this.screen);
+                                if !screen.blocked
+                                    && last_thumbnail
+                                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
+                                {
+                                    if let Some(jpeg) = picture_thumbnail(&spare) {
+                                        *lock(&this.thumbnail) = Some(jpeg);
+                                        last_thumbnail = Some(Instant::now());
+                                    }
+                                }
                                 screen.desktop = desktop;
                                 screen.size = size;
                                 screen.jpeg = None;
@@ -643,6 +673,45 @@ impl ViewerMedia {
             screen.arrived();
         }
     }
+}
+
+fn encode_thumbnail(image: image::RgbImage) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 70)
+        .encode_image(&image)
+        .ok()?;
+    Some(bytes)
+}
+
+fn picture_thumbnail(picture: &Picture) -> Option<Vec<u8>> {
+    let (width, height) = (picture.width, picture.height);
+    if width < 2
+        || height < 2
+        || picture.luma.len() < width * height
+        || picture.chroma.len() < width * height / 2
+    {
+        return None;
+    }
+    let scale = (320.0 / width as f32).min(180.0 / height as f32).min(1.0);
+    let (w, h) = (
+        (width as f32 * scale).max(1.0) as u32,
+        (height as f32 * scale).max(1.0) as u32,
+    );
+    let mut image = image::RgbImage::new(w, h);
+    for (x, y, pixel) in image.enumerate_pixels_mut() {
+        let sx = x as usize * width / w as usize;
+        let sy = y as usize * height / h as usize;
+        let chroma = (sy / 2) * width + (sx / 2) * 2;
+        let yy = (picture.luma[sy * width + sx] as f32 - 16.0) * (255.0 / 219.0);
+        let u = picture.chroma[chroma] as f32 - 128.0;
+        let v = picture.chroma[chroma + 1] as f32 - 128.0;
+        *pixel = image::Rgb([
+            (yy + 1.596 * v).clamp(0.0, 255.0) as u8,
+            (yy - 0.392 * u - 0.813 * v).clamp(0.0, 255.0) as u8,
+            (yy + 2.017 * u).clamp(0.0, 255.0) as u8,
+        ]);
+    }
+    encode_thumbnail(image)
 }
 
 /// Draws NV12 pictures with a shader, so the CPU never converts colors.

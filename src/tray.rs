@@ -175,7 +175,9 @@ fn add_icon(window: HWND) -> bool {
     unsafe {
         // The icon that build.rs embeds has the number 1.
         let icon = GetModuleHandleW(None)
-            .and_then(|module| LoadIconW(Some(module.into()), PCWSTR(1 as *const u16)))
+            .and_then(|module| {
+                LoadIconW(Some(module.into()), PCWSTR(std::ptr::without_provenance(1)))
+            })
             .or_else(|_| LoadIconW(None, IDI_APPLICATION));
         data.hIcon = icon.unwrap_or_default();
     }

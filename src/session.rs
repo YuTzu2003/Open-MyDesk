@@ -102,8 +102,15 @@ pub fn set_start_with_windows(enabled: bool) -> Result<()> {
             let command = HSTRING::from(run_command()?);
             let bytes = (command.len() + 1) * 2;
             let data = Some(command.as_ptr().cast());
-            RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_NAME, REG_SZ.0, data, bytes as u32)
-                .ok()?;
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                RUN_KEY,
+                RUN_NAME,
+                REG_SZ.0,
+                data,
+                bytes as u32,
+            )
+            .ok()?;
         } else if starts_with_windows() {
             RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_NAME).ok()?;
         }
@@ -309,6 +316,17 @@ fn user_sid() -> Result<String> {
 mod tests {
     use super::*;
 
+    /// cargo test --lib windows_starts_the_app -- --ignored
+    #[test]
+    #[ignore = "changes what starts with Windows for a moment"]
+    fn windows_starts_the_app_when_asked_to() {
+        assert!(!starts_with_windows());
+        set_start_with_windows(true).unwrap();
+        let enabled = starts_with_windows();
+        set_start_with_windows(false).unwrap();
+        assert!(enabled && !starts_with_windows());
+    }
+
     #[test]
     fn a_second_start_shows_the_first_window() {
         let folder = |name| std::path::PathBuf::from(format!("{name}-{}", uuid::Uuid::new_v4()));
@@ -317,9 +335,7 @@ mod tests {
         // Other settings, other instance.
         assert!(Instance::claim(&folder("other"), false).unwrap().is_some());
         let (sender, shown) = std::sync::mpsc::channel();
-        thread::spawn(move || {
-            while first.wait() && sender.send(()).is_ok() {}
-        });
+        thread::spawn(move || while first.wait() && sender.send(()).is_ok() {});
         assert!(Instance::claim(&data, true).unwrap().is_none());
         assert!(shown.recv_timeout(Duration::from_millis(300)).is_err());
         assert!(Instance::claim(&data, false).unwrap().is_none());

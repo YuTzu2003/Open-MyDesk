@@ -153,11 +153,17 @@ pub fn start(share: Weak<Share>) -> SystemClipboard {
             // The session whose files are on the clipboard, and the state of the
             // clipboard after they were put there.
             let mut offered: Option<(String, u32)> = None;
+            let mut seen = GetClipboardSequenceNumber();
             let mut message = MSG::default();
             while GetMessageW(&mut message, None, 0, 0).as_bool() {
                 let Some(share) = share.upgrade() else { break };
                 if message.message == WM_CLIPBOARDUPDATE {
-                    if let Some(content) = read(window, formats) {
+                    // Programs fill the clipboard in several steps.
+                    thread::sleep(Duration::from_millis(50));
+                    let now = GetClipboardSequenceNumber();
+                    if std::mem::replace(&mut seen, now) != now
+                        && let Some(content) = read(window, formats)
+                    {
                         share.copied(content, None);
                     }
                 } else if message.message == WM_APP && message.hwnd == window {
@@ -605,6 +611,41 @@ mod tests {
     use crate::share::tests::{folder_with_files, offered, pair};
     use windows::Win32::System::Ole::ReleaseStgMedium;
 
+    /// Opens a folder window, pastes, waits for a file and closes the window.
+    const EXPLORER_PASTE: &str = r#"
+        Add-Type -Name Native -Namespace Test -MemberDefinition '
+            [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+            public static extern System.IntPtr FindWindowEx(System.IntPtr parent, System.IntPtr after, string type, string title);
+            [DllImport("user32.dll")]
+            public static extern bool PostMessage(System.IntPtr window, uint message, System.IntPtr wide, System.IntPtr low);'
+        function Find-View($window) {
+            $zero = [IntPtr]::Zero
+            $view = [Test.Native]::FindWindowEx($window, $zero, 'SHELLDLL_DefView', [NullString]::Value)
+            if ($view -ne $zero) { return $view }
+            $child = [Test.Native]::FindWindowEx($window, $zero, [NullString]::Value, [NullString]::Value)
+            while ($child -ne $zero) {
+                $view = Find-View $child
+                if ($view -ne $zero) { return $view }
+                $child = [Test.Native]::FindWindowEx($window, $child, [NullString]::Value, [NullString]::Value)
+            }
+            return $zero
+        }
+        function Paste-Into($folder, $last) {
+            $shell = New-Object -ComObject Shell.Application
+            $shell.Open($folder)
+            for ($i = 0; $i -lt 50 -and -not $window; $i++) {
+                Start-Sleep -Milliseconds 200
+                $window = $shell.Windows() | Where-Object { $_.Document.Folder.Self.Path -eq $folder }
+            }
+            Start-Sleep 1
+            # The command of Ctrl+V.
+            $null = [Test.Native]::PostMessage((Find-View ([IntPtr]$window.HWND)), 0x111, [IntPtr]0x701A, [IntPtr]::Zero)
+            for ($i = 0; $i -lt 50 -and -not (Test-Path -LiteralPath $last); $i++) { Start-Sleep -Milliseconds 200 }
+            Start-Sleep 2
+            $window.Quit()
+        }
+    "#;
+
     /// What Explorer does, without the clipboard of whoever runs the tests.
     #[test]
     fn explorer_can_read_names_and_contents() {
@@ -670,6 +711,62 @@ mod tests {
             let format = wanted(formats.contents, folder as i32, TYMED_ISTREAM.0);
             assert!(object.GetData(&format).is_err());
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// Copies and pastes with Explorer itself.
+    /// cargo test --lib explorer_copies -- --ignored
+    #[test]
+    #[ignore = "replaces what is on the clipboard"]
+    fn explorer_copies_and_pastes_between_two_computers() {
+        let powershell = |script: String| {
+            let status = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-STA", "-Command", &script])
+                .status();
+            assert!(status.unwrap().success());
+        };
+        let (here, there) = pair();
+        let (root, large) = folder_with_files();
+        let target = root.join("貼上");
+        std::fs::create_dir(&target).unwrap();
+
+        // Copied here, the list reaches the clipboard over there.
+        there.use_system_clipboard();
+        here.copied(Copied::Files(vec![root.join("資料夾")]), None);
+        thread::sleep(Duration::from_secs(1));
+        powershell(format!(
+            "{EXPLORER_PASTE} Paste-Into '{}' '{}'",
+            target.display(),
+            target.join("資料夾\\空檔.txt").display()
+        ));
+        let pasted = std::fs::read(target.join("資料夾\\大檔.bin")).unwrap();
+        assert!(pasted == large);
+        assert!(target.join("資料夾\\空檔.txt").exists());
+        assert!(target.join("資料夾\\空的").is_dir());
+        let changed = |path: PathBuf| std::fs::metadata(path).unwrap().modified().unwrap();
+        assert_eq!(
+            changed(target.join("資料夾\\大檔.bin")),
+            changed(root.join("資料夾\\大檔.bin"))
+        );
+
+        // What came from the other side is not sent back, and leaves the
+        // clipboard together with the session.
+        assert!(there.offers_made() == 0);
+        there.disconnect("session");
+        thread::sleep(Duration::from_millis(500));
+        let window = HWND::default();
+        assert!(read(window, Formats::new()).is_none());
+
+        // Copied in Explorer, it is offered to the other side.
+        let (here, _there) = pair();
+        here.use_system_clipboard();
+        powershell(format!(
+            "Set-Clipboard -Path '{}'",
+            root.join("資料夾").display()
+        ));
+        thread::sleep(Duration::from_millis(500));
+        let offers = here.offers_made();
+        assert!((1..=2).contains(&offers), "{offers}");
         std::fs::remove_dir_all(root).unwrap();
     }
 }

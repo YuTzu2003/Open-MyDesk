@@ -52,6 +52,9 @@ impl PeerStore {
         if !known {
             db.execute_batch("ALTER TABLE saved_computers ADD COLUMN protected_password TEXT")?;
         }
+        if db.prepare("SELECT thumbnail FROM saved_computers").is_err() {
+            db.execute_batch("ALTER TABLE saved_computers ADD COLUMN thumbnail BLOB")?;
+        }
         Ok(Self { db })
     }
 
@@ -141,6 +144,26 @@ impl PeerStore {
         Ok(())
     }
 
+    pub fn thumbnail(&self, network: &str, id: &str) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT thumbnail FROM saved_computers WHERE network=?1 AND device_id=?2",
+                params![network, id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    pub fn set_thumbnail(&self, network: &str, id: &str, image: &[u8]) -> Result<()> {
+        self.db.execute(
+            "UPDATE saved_computers SET thumbnail=?3 WHERE network=?1 AND device_id=?2",
+            params![network, id, image],
+        )?;
+        Ok(())
+    }
+
     pub fn forget(&self, network: &str, id: &str) -> Result<()> {
         self.db.execute(
             "DELETE FROM saved_computers WHERE network=?1 AND device_id=?2",
@@ -163,6 +186,22 @@ impl PeerStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn thumbnails_are_scoped_and_removed_with_computers() {
+        let store = PeerStore::open(Path::new(":memory:")).unwrap();
+        let id = "ABCD1234EF56";
+        store.connected("lan", id).unwrap();
+        store.connected("cloud", id).unwrap();
+        store.set_thumbnail("lan", id, b"preview").unwrap();
+        assert_eq!(
+            store.thumbnail("lan", id).unwrap().as_deref(),
+            Some(&b"preview"[..])
+        );
+        assert!(store.thumbnail("cloud", id).unwrap().is_none());
+        store.forget("lan", id).unwrap();
+        assert!(store.thumbnail("lan", id).unwrap().is_none());
+    }
+
     #[test]
     fn address_book_and_networks_remain_separate() {
         let store = PeerStore::open(Path::new(":memory:")).unwrap();
@@ -197,7 +236,9 @@ mod tests {
         store.suggest_name("lan", first, "OFFICE-PC").unwrap();
         assert_eq!(names(&store), ["公司", second]);
 
-        store.set_password("lan", first, Some("a Secret 1")).unwrap();
+        store
+            .set_password("lan", first, Some("a Secret 1"))
+            .unwrap();
         let stored: String = store
             .db
             .query_row(

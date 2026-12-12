@@ -213,7 +213,10 @@ impl AppConfig {
     }
 
     pub fn password(&self) -> Result<Option<String>> {
-        self.protected_password.as_deref().map(reveal_text).transpose()
+        self.protected_password
+            .as_deref()
+            .map(reveal_text)
+            .transpose()
     }
 
     pub fn set_password(&mut self, password: Option<&str>) -> Result<()> {

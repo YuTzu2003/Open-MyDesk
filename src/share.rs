@@ -516,6 +516,12 @@ impl io::Read for RemoteFile {
 pub mod tests {
     use super::*;
 
+    impl Share {
+        pub fn offers_made(&self) -> usize {
+            lock(&self.offers).len()
+        }
+    }
+
     /// Two computers whose messages go straight to each other.
     pub fn pair() -> (Arc<Share>, Arc<Share>) {
         let (here, there) = (Share::new(true), Share::new(true));
