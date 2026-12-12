@@ -488,7 +488,10 @@ fn connect_to_host(
         );
         return;
     };
-    if hub.sessions.values().any(|s| s.host_id == target_device_id) {
+    // A session in use makes way for the next controller once the host has
+    // verified it, so only one that is still being set up blocks another.
+    let connecting = |s: &SessionRoute| s.host_id == target_device_id && !s.active;
+    if hub.sessions.values().any(connecting) {
         record_connection_attempt(
             state,
             &session_id,

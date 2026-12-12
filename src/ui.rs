@@ -319,9 +319,12 @@ impl RemoteDeskApp {
                     };
                     if ui.add(danger(label, 112.0)).clicked() {
                         self.send_host_control(ClientMessage::CloseSession {
-                            session_id: id,
+                            session_id: id.clone(),
                             reason: reason.to_owned(),
                         });
+                        self.host_auth_deadline = None;
+                        self.host_status = reason.to_owned();
+                        self.finish_host_session(&id, reason);
                     }
                 });
             });
@@ -855,6 +858,25 @@ impl RemoteDeskApp {
         note(
             ui,
             "密碼可使用英文、數字及符號，大小寫和空白都會保留。設定後選擇密碼無人值守即可連線，無需現場允許。",
+        );
+        ui.add_space(12.0);
+        let enabled = self.can_take_over.load(Ordering::Relaxed);
+        let waiting = self.changing_take_over.is_some();
+        row(ui, "接手遠端桌面", |ui| {
+            dot(ui, if enabled { ONLINE } else { MUTED });
+            ui.label(if enabled { "已啟用" } else { "未啟用" });
+            let label = match (waiting, enabled) {
+                (true, _) => "請在 Windows 按「是」…",
+                (false, true) => "停用",
+                (false, false) => "啟用",
+            };
+            if ui.add_enabled(!waiting, secondary(label, 180.0)).clicked() {
+                self.change_take_over(!enabled);
+            }
+        });
+        note(
+            ui,
+            "啟用後，別人操控這台電腦時會自動中斷 Windows 遠端桌面，改在實體螢幕繼續；實體螢幕會保持未鎖定。需要系統管理員授權一次。",
         );
     }
 

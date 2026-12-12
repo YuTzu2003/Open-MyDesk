@@ -22,6 +22,7 @@ use remotedesk::{
     client::{ClientHandle, NetEvent, Outbound},
     protocol::{InputAction, MouseButton, SecurePayload, encode_relay_frame, split_relay_frame},
     session::screen_available,
+    share::{self, Share},
     video::{
         CursorShape, Decoder, MediaMessage, Picture, ScreenEncoder, VideoSettings, blocked_message,
         cursor_message, cursor_shape_message, video_message,
@@ -43,6 +44,8 @@ pub enum AppEvent {
     Net(NetEvent),
     /// A decrypted message, or `None` if it failed authentication.
     Payload(String, Option<SecurePayload>),
+    /// The host of this session told its name, and that it can copy and paste.
+    Hello(String, String),
 }
 
 pub struct AppClient {
@@ -85,7 +88,7 @@ where
     AppClient { outbound, events }
 }
 
-fn send(
+pub fn send(
     crypto: &SharedCrypto,
     outbound: &UnboundedSender<Outbound>,
     session: &str,
@@ -118,6 +121,7 @@ pub fn send_payload(
 
 pub struct HostMedia {
     crypto: SharedCrypto,
+    share: Arc<Share>,
     pub input: Mutex<HostInput>,
     flow: Mutex<Flow>,
     /// The session whose viewer can decode video.
@@ -132,9 +136,15 @@ pub struct HostMedia {
 }
 
 impl HostMedia {
-    pub fn new(crypto: SharedCrypto, settings: VideoSettings, jpeg_quality: u8) -> Arc<Self> {
+    pub fn new(
+        crypto: SharedCrypto,
+        share: Arc<Share>,
+        settings: VideoSettings,
+        jpeg_quality: u8,
+    ) -> Arc<Self> {
         Arc::new(Self {
             crypto,
+            share,
             input: Mutex::new(HostInput::new()),
             flow: Mutex::new(Flow::new()),
             video: Mutex::new(None),
@@ -155,8 +165,18 @@ impl HostMedia {
     }
 
     fn receive(&self, session: &str, packet: &[u8]) -> Option<AppEvent> {
-        let opened = lock(&self.crypto).get_mut(session)?.open(session, packet);
-        match opened {
+        let opened = lock(&self.crypto)
+            .get_mut(session)?
+            .open_bytes(session, packet);
+        let payload = match opened {
+            Ok(message) if message.first().is_some_and(|kind| *kind != b'{') => {
+                self.share.receive(session, &message);
+                return None;
+            }
+            Ok(json) => serde_json::from_slice(&json).map_err(anyhow::Error::from),
+            Err(error) => Err(error),
+        };
+        match payload {
             Ok(SecurePayload::Input(action)) => lock(&self.input).apply(session, action),
             Ok(SecurePayload::FrameAck { sequence }) => lock(&self.flow).acknowledged(sequence),
             Ok(SecurePayload::VideoReady) => *lock(&self.video) = Some(session.to_owned()),
@@ -518,6 +538,7 @@ impl ViewerMedia {
         self: &Arc<Self>,
         client: ClientHandle,
         crypto: SharedCrypto,
+        share: Arc<Share>,
         ctx: egui::Context,
     ) -> AppClient {
         let this = self.clone();
@@ -552,6 +573,13 @@ impl ViewerMedia {
                     },
                     Err(_) => return Some(AppEvent::Payload(session.to_owned(), None)),
                 };
+                if message.first().is_some_and(|kind| *kind >= share::FIRST_KIND) {
+                    if let Some(name) = share::parse_hello(&message) {
+                        return Some(AppEvent::Hello(session.to_owned(), name));
+                    }
+                    share.receive(session, &message);
+                    return None;
+                }
                 match MediaMessage::parse(&message)? {
                     MediaMessage::Video {
                         sequence,
@@ -877,7 +905,7 @@ mod tests {
             fps: setting("FPS", 60),
         };
         let host_crypto = SharedCrypto::default();
-        let media = HostMedia::new(host_crypto.clone(), settings, 55);
+        let media = HostMedia::new(host_crypto.clone(), Share::new(true), settings, 55);
         let host = media.attach(client::spawn_host(url.clone(), None, None), ctx.clone());
         let id = wait(&host, |e| match e {
             AppEvent::Net(NetEvent::Server(ServerMessage::Registered { device_id, .. })) => {
@@ -888,7 +916,7 @@ mod tests {
         let viewer_crypto = SharedCrypto::default();
         let screen = Arc::new(ViewerMedia::default());
         let controller = client::spawn_controller(url, id, "test".into(), false);
-        let viewer = screen.attach(controller, viewer_crypto.clone(), ctx);
+        let viewer = screen.attach(controller, viewer_crypto.clone(), Share::new(true), ctx);
         let session = wait(&host, |e| match e {
             AppEvent::Net(NetEvent::Server(ServerMessage::SessionOffer { session_id, .. })) => {
                 Some(session_id)

@@ -182,7 +182,9 @@ export class SignalingHub extends DurableObject {
         last_seen_utc: this.lastSeen(target),
       });
     }
-    if (this.busy(target)) return this.send(ws, "busy", { device_id: target });
+    // A session in use makes way for the next controller once the host has
+    // verified it, so only one that is still being set up blocks another.
+    if (this.connecting(target)) return this.send(ws, "busy", { device_id: target });
     const id = crypto.randomUUID();
     this.sql.exec(
       `INSERT INTO sessions (id, host_id, host_conn, controller_conn, created_at)
@@ -304,6 +306,10 @@ export class SignalingHub extends DurableObject {
     if (!ws) return false;
     const pinged = this.ctx.getWebSocketAutoResponseTimestamp(ws)?.getTime() ?? 0;
     return Date.now() - Math.max(pinged, ws.deserializeAttachment().since) < STALE_MS;
+  }
+
+  connecting(id) {
+    return Boolean(this.row("SELECT 1 FROM sessions WHERE host_id = ? AND active = 0", id));
   }
 
   busy(id) {

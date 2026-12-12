@@ -1,8 +1,11 @@
-//! Local address book. Connection history, passwords and auth codes are
-//! deliberately absent. Entries are scoped to the discovery network.
+//! Local address book. Computers are added when they are connected to. Their
+//! passwords are only kept if asked to, readable for this Windows user alone.
+//! Entries are scoped to the discovery network.
 use anyhow::{Result, ensure};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension as _, params};
 use std::path::Path;
+
+use crate::config::{protect_text, reveal_text};
 
 pub struct PeerStore {
     db: Connection,
@@ -14,6 +17,7 @@ pub struct Computer {
     pub name: String,
     pub favorite: bool,
     pub last_seen: Option<String>,
+    pub has_password: bool,
 }
 
 pub fn normalize_id(value: &str) -> Result<String> {
@@ -41,7 +45,60 @@ impl PeerStore {
                 last_connected TEXT, last_seen TEXT,
                 PRIMARY KEY(network, device_id));",
         )?;
+        // Lists from before passwords could be kept.
+        let known = db
+            .prepare("SELECT protected_password FROM saved_computers")
+            .is_ok();
+        if !known {
+            db.execute_batch("ALTER TABLE saved_computers ADD COLUMN protected_password TEXT")?;
+        }
         Ok(Self { db })
+    }
+
+    /// Adds a computer that was connected to, or moves it to the front.
+    pub fn connected(&self, network: &str, id: &str) -> Result<()> {
+        let id = normalize_id(id)?;
+        self.db.execute(
+            "INSERT INTO saved_computers(network,device_id,name,last_connected)
+            VALUES(?1,?2,?2,?3)
+            ON CONFLICT(network,device_id) DO UPDATE SET last_connected=excluded.last_connected",
+            params![network, id, chrono::Utc::now().to_rfc3339()],
+        )?;
+        Ok(())
+    }
+
+    /// The name a computer has itself, unless another one was chosen here.
+    pub fn suggest_name(&self, network: &str, id: &str, name: &str) -> Result<()> {
+        if !name.trim().is_empty() {
+            self.db.execute(
+                "UPDATE saved_computers SET name=?3
+                WHERE network=?1 AND device_id=?2 AND name=device_id",
+                params![network, id, name.trim()],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// `None` forgets it.
+    pub fn set_password(&self, network: &str, id: &str, password: Option<&str>) -> Result<()> {
+        let protected = password.map(protect_text).transpose()?;
+        self.db.execute(
+            "UPDATE saved_computers SET protected_password=?3 WHERE network=?1 AND device_id=?2",
+            params![network, id, protected],
+        )?;
+        Ok(())
+    }
+
+    pub fn password(&self, network: &str, id: &str) -> Result<Option<String>> {
+        let protected: Option<Option<String>> = self
+            .db
+            .query_row(
+                "SELECT protected_password FROM saved_computers WHERE network=?1 AND device_id=?2",
+                params![network, id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        protected.flatten().as_deref().map(reveal_text).transpose()
     }
 
     pub fn save_computer(&self, network: &str, id: &str, name: &str) -> Result<()> {
@@ -59,8 +116,9 @@ impl PeerStore {
 
     pub fn computers(&self, network: &str) -> Result<Vec<Computer>> {
         let mut query = self.db.prepare(
-            "SELECT device_id,name,favorite,last_seen FROM saved_computers
-            WHERE network=?1 ORDER BY favorite DESC, name, device_id LIMIT 200",
+            "SELECT device_id,name,favorite,last_seen,protected_password IS NOT NULL
+            FROM saved_computers WHERE network=?1
+            ORDER BY favorite DESC, last_connected DESC, name, device_id LIMIT 200",
         )?;
         Ok(query
             .query_map([network], |r| {
@@ -69,6 +127,7 @@ impl PeerStore {
                     name: r.get(1)?,
                     favorite: r.get(2)?,
                     last_seen: r.get(3)?,
+                    has_password: r.get(4)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)
@@ -117,6 +176,43 @@ mod tests {
         assert!(store.computers("other-server").unwrap().is_empty());
         store.forget("lan", "ABCD1234EF56").unwrap();
         assert!(store.computers("lan").unwrap().is_empty());
+    }
+
+    #[test]
+    fn connecting_remembers_a_computer_and_its_password() {
+        let store = PeerStore::open(Path::new(":memory:")).unwrap();
+        let (first, second) = ("AAAABBBBCCCC", "DDDDEEEEFFFF");
+        store.connected("lan", first).unwrap();
+        store.suggest_name("lan", first, "OFFICE-PC").unwrap();
+        store.connected("lan", second).unwrap();
+        let names = |store: &PeerStore| {
+            let computers = store.computers("lan").unwrap();
+            computers.into_iter().map(|c| c.name).collect::<Vec<_>>()
+        };
+        assert_eq!(names(&store), [second, "OFFICE-PC"]);
+
+        // The latest comes first. A name that was chosen here stays.
+        store.save_computer("lan", first, "公司").unwrap();
+        store.connected("lan", first).unwrap();
+        store.suggest_name("lan", first, "OFFICE-PC").unwrap();
+        assert_eq!(names(&store), ["公司", second]);
+
+        store.set_password("lan", first, Some("a Secret 1")).unwrap();
+        let stored: String = store
+            .db
+            .query_row(
+                "SELECT protected_password FROM saved_computers WHERE device_id=?1",
+                [first],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(!stored.contains("Secret"));
+        let password = |id| store.password("lan", id).unwrap();
+        assert_eq!(password(first).as_deref(), Some("a Secret 1"));
+        assert_eq!(password(second), None);
+        assert!(store.computers("lan").unwrap()[0].has_password);
+        store.set_password("lan", first, None).unwrap();
+        assert_eq!(password(first), None);
     }
 
     #[test]

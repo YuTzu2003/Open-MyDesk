@@ -50,6 +50,11 @@ pub struct AppConfig {
     /// Height of the picture sent to viewers; 0 keeps the native resolution.
     pub video_height: u32,
     pub video_fps: u32,
+    /// Skip the sign-in page, as chosen there before.
+    pub guest: bool,
+    /// Closing the window leaves this computer reachable.
+    pub run_in_background: bool,
+    pub share_clipboard: bool,
 }
 
 impl Default for AppConfig {
@@ -62,10 +67,13 @@ impl Default for AppConfig {
             protected_token: None,
             access_mode: AccessMode::Onsite,
             protected_password: None,
-            display_name: "Windows 電腦".to_owned(),
+            display_name: computer_name(),
             jpeg_quality: 55,
             video_height: 1080,
             video_fps: 60,
+            guest: false,
+            run_in_background: true,
+            share_clipboard: true,
         }
     }
 }
@@ -157,6 +165,10 @@ impl AppConfig {
         if config.access_mode == AccessMode::PasswordAndConfirmation {
             config.access_mode = AccessMode::Onsite;
         }
+        // The name every computer had before, which told them nothing apart.
+        if config.display_name == UNNAMED {
+            config.display_name = computer_name();
+        }
         let network = std::env::current_exe()?.with_file_name("network-config.json");
         if network.exists() {
             config.adopt_deployment(&fs::read(&network)?)?;
@@ -201,7 +213,7 @@ impl AppConfig {
     }
 
     pub fn password(&self) -> Result<Option<String>> {
-        self.unprotect(self.protected_password.as_deref())
+        self.protected_password.as_deref().map(reveal_text).transpose()
     }
 
     pub fn set_password(&mut self, password: Option<&str>) -> Result<()> {
@@ -210,7 +222,7 @@ impl AppConfig {
     }
 
     pub fn token(&self) -> Result<Option<String>> {
-        self.unprotect(self.protected_token.as_deref())
+        self.protected_token.as_deref().map(reveal_text).transpose()
     }
 
     pub fn set_token(&mut self, token: &str) -> Result<()> {
@@ -223,21 +235,23 @@ impl AppConfig {
         self.protected_token = None;
         self.save()
     }
-
-    fn unprotect(&self, value: Option<&str>) -> Result<Option<String>> {
-        let Some(value) = value else {
-            return Ok(None);
-        };
-        let protected = STANDARD.decode(value).context("decode protected setting")?;
-        let clear = windows_dpapi::decrypt_data(&protected, windows_dpapi::Scope::User, None)
-            .context("decrypt Windows user-protected setting")?;
-        Ok(Some(
-            String::from_utf8(clear).context("protected setting is not UTF-8")?,
-        ))
-    }
 }
 
-fn protect_text(value: &str) -> Result<String> {
+const UNNAMED: &str = "Windows 電腦";
+
+fn computer_name() -> String {
+    std::env::var("COMPUTERNAME").unwrap_or_else(|_| UNNAMED.to_owned())
+}
+
+/// Reverses `protect_text`, for the same Windows user only.
+pub(crate) fn reveal_text(value: &str) -> Result<String> {
+    let protected = STANDARD.decode(value).context("decode protected setting")?;
+    let clear = windows_dpapi::decrypt_data(&protected, windows_dpapi::Scope::User, None)
+        .context("decrypt Windows user-protected setting")?;
+    String::from_utf8(clear).context("protected setting is not UTF-8")
+}
+
+pub(crate) fn protect_text(value: &str) -> Result<String> {
     let protected = windows_dpapi::encrypt_data(value.as_bytes(), windows_dpapi::Scope::User, None)
         .context("protect setting with Windows DPAPI")?;
     Ok(STANDARD.encode(protected))

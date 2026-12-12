@@ -1,6 +1,7 @@
 pub mod audit;
 pub mod auth;
 pub mod client;
+pub mod clipboard;
 pub mod config;
 pub mod crypto;
 pub mod database;
@@ -10,5 +11,6 @@ pub mod peers;
 pub mod protocol;
 pub mod relay;
 pub mod session;
+pub mod share;
 pub mod stun;
 pub mod video;

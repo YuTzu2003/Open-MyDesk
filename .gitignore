@@ -35,6 +35,10 @@
 .env
 .env.*
 !.env.example
+.dev.vars
+.dev.vars.*
+auth-config.json
+network-config.json
 *.local.json
 appsettings.*.json
 !appsettings.json

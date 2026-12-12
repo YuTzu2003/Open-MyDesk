@@ -6,7 +6,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc::TryRecvError,
+        mpsc::{Receiver, TryRecvError},
     },
     thread,
     time::{Duration, Instant},
@@ -26,7 +26,7 @@ use remotedesk::{
         ClientMessage, InputAction, MouseButton, PROTOCOL_VERSION, SecretKind, SecurePayload,
         ServerMessage, encode_relay_frame,
     },
-    session::{in_remote_desktop, screen_available},
+    session::{self, in_remote_desktop, screen_available},
     video::VideoSettings,
 };
 use spake2::{Ed25519Group, Identity, Password, Spake2};
@@ -153,9 +153,20 @@ struct HostSession {
     /// Whether it began while Windows Remote Desktop was in use already.
     in_remote_desktop: bool,
     screen_lost: Option<Instant>,
+    /// It is ending Windows Remote Desktop at the moment.
+    taking_over: bool,
 }
 
 const REMOTE_DESKTOP_REASON: &str = "對方電腦正由 Windows 遠端桌面使用，連線已中斷";
+const REPLACED_REASON: &str = "已由另一個連線接手操控，這個連線已中斷";
+
+fn connected_status(allow_control: bool) -> &'static str {
+    if allow_control {
+        "已連線：允許操控"
+    } else {
+        "已連線：僅觀看"
+    }
+}
 
 struct RemoteDeskApp {
     ctx: egui::Context,
@@ -173,6 +184,11 @@ struct RemoteDeskApp {
     incoming_offer: Option<PendingOffer>,
     host_pake: Option<HostPake>,
     host_session: Option<HostSession>,
+    /// Still in use while the controller in `host_session` is being verified.
+    host_previous: Option<HostSession>,
+    /// Whether a controller may end Windows Remote Desktop on this computer.
+    can_take_over: Arc<AtomicBool>,
+    changing_take_over: Option<Receiver<Result<(), String>>>,
     host_code: Option<String>,
     host_auth_deadline: Option<Instant>,
     auth_failures: VecDeque<Instant>,
@@ -449,6 +465,9 @@ impl RemoteDeskApp {
             incoming_offer: None,
             host_pake: None,
             host_session: None,
+            host_previous: None,
+            can_take_over: Arc::default(),
+            changing_take_over: None,
             host_code: None,
             host_auth_deadline: None,
             auth_failures: VecDeque::new(),
@@ -543,18 +562,7 @@ impl RemoteDeskApp {
     }
 
     fn stop_host(&mut self) {
-        if let Some(session_id) = self
-            .host_session
-            .as_ref()
-            .map(|session| session.session_id.clone())
-        {
-            self.send_host_control(ClientMessage::CloseSession {
-                session_id: session_id.clone(),
-                reason: "被控端暫停接受連線".to_owned(),
-            });
-            self.host_auth_deadline = None;
-            self.finish_host_session(&session_id, "被控端中斷");
-        }
+        self.end_host_sessions("被控端暫停接受連線", "被控端中斷");
         if let Some(client) = self.host_client.take() {
             let _ = client.outbound.send(Outbound::Stop);
         }
@@ -710,6 +718,7 @@ impl RemoteDeskApp {
             allow_control,
             state,
         });
+        self.host_previous = self.host_session.take();
         self.host_session = Some(HostSession {
             session_id: offer.session_id.clone(),
             controller_name: offer.controller_name,
@@ -718,6 +727,7 @@ impl RemoteDeskApp {
             authenticated: false,
             in_remote_desktop: in_remote_desktop(),
             screen_lost: None,
+            taking_over: false,
         });
         self.send_host_control(ClientMessage::Respond {
             session_id: offer.session_id.clone(),
@@ -823,9 +833,7 @@ impl RemoteDeskApp {
                 }
             };
             if matches!(event, NetEvent::Stopped) {
-                if let Some(id) = self.host_session.as_ref().map(|s| s.session_id.clone()) {
-                    self.finish_host_session(&id, "網路服務已停止");
-                }
+                self.end_host_sessions("網路服務已停止", "網路服務已停止");
                 self.host_client = None;
                 *lock(&self.host_media.outbound) = None;
                 continue;
@@ -860,6 +868,7 @@ impl RemoteDeskApp {
         if self.host_session.is_some() {
             self.end_if_remote_desktop_took_over(in_remote_desktop(), screen_available());
         }
+        self.poll_take_over_setting();
         self.maybe_ping();
     }
 
@@ -906,10 +915,19 @@ impl RemoteDeskApp {
                         controller_name,
                         unattended,
                     };
-                    if in_remote_desktop() && !screen_available() {
-                        self.reject_offer(&offer.session_id, REMOTE_DESKTOP_REASON);
-                    } else if self.host_session.is_some() || self.incoming_offer.is_some() {
-                        self.reject_offer(&offer.session_id, "被控端目前已有工作階段");
+                    let hidden = in_remote_desktop() && !screen_available();
+                    let verifying = self
+                        .host_session
+                        .as_ref()
+                        .is_some_and(|session| session.started_at.is_none());
+                    if hidden && !offer.unattended {
+                        let reason = "對方電腦目前沒有畫面，無法現場確認，請改用「密碼無人值守」";
+                        self.reject_offer(&offer.session_id, reason);
+                    } else if hidden && !self.can_take_over.load(Ordering::Relaxed) {
+                        let reason = "對方電腦正由 Windows 遠端桌面使用。請先在對方的「設定 → 安全性」啟用「接手遠端桌面」";
+                        self.reject_offer(&offer.session_id, reason);
+                    } else if verifying || self.incoming_offer.is_some() {
+                        self.reject_offer(&offer.session_id, "對方正在確認另一個連線，請稍後再試");
                     } else if offer.unattended {
                         self.start_host_auth(offer, true);
                     } else {
@@ -941,6 +959,17 @@ impl RemoteDeskApp {
                     session_id,
                     allow_control,
                 } => {
+                    // Verified: whoever was in control makes way.
+                    let replaces = self.host_session.as_ref().is_some_and(|session| {
+                        session.session_id == session_id && session.authenticated
+                    });
+                    if let Some(previous) = self.host_previous.take_if(|_| replaces) {
+                        self.send_host_control(ClientMessage::CloseSession {
+                            session_id: previous.session_id.clone(),
+                            reason: REPLACED_REASON.to_owned(),
+                        });
+                        self.forget_active_session(&previous, "由另一個連線接手");
+                    }
                     if let Some(session) = self.host_session.as_mut() {
                         if session.session_id == session_id && session.authenticated {
                             session.allow_control = session.allow_control && allow_control;
@@ -952,11 +981,18 @@ impl RemoteDeskApp {
                                 lock(&self.host_media.input).allow(&session_id);
                             }
                             *lock(&self.host_media.session) = Some(session_id);
-                            self.host_status = if allow_control {
-                                "已連線：允許操控".to_owned()
-                            } else {
-                                "已連線：僅觀看".to_owned()
-                            };
+                            if session.allow_control
+                                && in_remote_desktop()
+                                && self.can_take_over.load(Ordering::Relaxed)
+                            {
+                                session.taking_over = true;
+                                thread::spawn(|| {
+                                    if let Err(error) = session::take_over() {
+                                        tracing::warn!("Remote Desktop stays: {error:#}");
+                                    }
+                                });
+                            }
+                            self.host_status = connected_status(allow_control).to_owned();
                             let _ = audit::log_event(
                                 self.config.device_id.as_deref(),
                                 Some(&session.session_id),
@@ -980,14 +1016,16 @@ impl RemoteDeskApp {
                     {
                         self.incoming_offer = None;
                     }
-                    if self
-                        .host_session
-                        .as_ref()
-                        .is_some_and(|s| s.session_id == session_id)
+                    if [&self.host_session, &self.host_previous]
+                        .into_iter()
+                        .flatten()
+                        .any(|s| s.session_id == session_id)
                     {
+                        self.host_status = reason.clone();
                         self.finish_host_session(&session_id, &reason);
+                    } else if self.host_session.is_none() {
+                        self.host_status = reason;
                     }
-                    self.host_status = reason;
                 }
                 ServerMessage::VersionMismatch { .. } => self.host_status = "版本不相容".to_owned(),
                 ServerMessage::Error { message } => {
@@ -1601,37 +1639,65 @@ impl RemoteDeskApp {
         let _ = session_id;
     }
 
-    /// Nothing can be shown or controlled once Windows Remote Desktop takes the
-    /// session away from the screen, so that counts as a disconnect.
+    /// The last one to connect is in control, so Windows Remote Desktop ends the
+    /// session. So does a Remote Desktop window that hides the screen.
     fn end_if_remote_desktop_took_over(&mut self, in_remote_desktop: bool, screen: bool) {
-        let Some(session) = &mut self.host_session else {
+        // The one in control, not one that is being verified.
+        let Some(session) = [&mut self.host_previous, &mut self.host_session]
+            .into_iter()
+            .flatten()
+            .find(|session| session.started_at.is_some())
+        else {
             return;
         };
         if screen {
             session.screen_lost = None;
         }
         if !in_remote_desktop {
+            session.in_remote_desktop = false;
+            session.taking_over = false;
             return;
         }
         // An administrator prompt hides the screen for a moment, too.
+        let patience = if session.taking_over { 15 } else { 3 };
         let lost = !screen
             && session
                 .screen_lost
                 .get_or_insert_with(Instant::now)
                 .elapsed()
-                > Duration::from_secs(3);
-        if session.in_remote_desktop && !lost {
-            return;
+                > Duration::from_secs(patience);
+        if lost || !session.in_remote_desktop {
+            self.end_host_sessions(REMOTE_DESKTOP_REASON, "由 Windows 遠端桌面接手");
+            self.host_status = "由 Windows 遠端桌面接手，連線已中斷".to_owned();
         }
-        let id = session.session_id.clone();
-        self.send_host_control(ClientMessage::CloseSession {
-            session_id: id.clone(),
-            reason: REMOTE_DESKTOP_REASON.to_owned(),
+    }
+
+    fn change_take_over(&mut self, enabled: bool) {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        self.changing_take_over = Some(receiver);
+        let ctx = self.ctx.clone();
+        thread::spawn(move || {
+            let result = session::set_take_over(enabled);
+            let _ = sender.send(result.map_err(|error| format!("{error:#}")));
+            ctx.request_repaint();
         });
-        self.host_auth_deadline = None;
-        self.host_pake = None;
-        self.host_code = None;
-        self.finish_host_session(&id, "由 Windows 遠端桌面接手");
+    }
+
+    fn poll_take_over_setting(&mut self) {
+        let Some(receiver) = &self.changing_take_over else {
+            return;
+        };
+        self.notice = match receiver.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            Ok(Ok(())) => {
+                let enabled = !self.can_take_over.load(Ordering::Relaxed);
+                self.can_take_over.store(enabled, Ordering::Relaxed);
+                "接手遠端桌面的設定已更新".to_owned()
+            }
+            Ok(Err(error)) => format!("無法變更設定：{error}"),
+            Err(TryRecvError::Disconnected) => "無法變更設定".to_owned(),
+        };
+        self.changing_take_over = None;
     }
 
     fn expire_pending_auth(&mut self) {
@@ -1664,38 +1730,59 @@ impl RemoteDeskApp {
         }
     }
 
-    fn finish_host_session(&mut self, session_id: &str, result: &str) {
-        lock(&self.host_media.input).revoke();
-        let duration = self
-            .host_session
-            .as_ref()
-            .filter(|session| session.session_id == session_id)
-            .and_then(|session| session.started_at.map(|start| start.elapsed()));
-        if self.host_auth_deadline.is_some()
-            && self.host_session.as_ref().is_some_and(|session| {
-                session.session_id == session_id && session.started_at.is_none()
-            })
-        {
-            self.auth_failures.push_back(Instant::now());
-        }
-        if let Some(session) = self.host_session.take() {
-            if session.session_id == session_id {
-                let _ = audit::log_event(
-                    self.config.device_id.as_deref(),
-                    Some(session_id),
-                    &session.controller_name,
-                    result,
-                    duration,
-                );
-            } else {
-                self.host_session = Some(session);
-            }
-        }
-        *lock(&self.host_media.session) = None;
-        self.host_pake = None;
-        self.host_code = None;
+    /// Ends the session in use and the one that is being verified.
+    fn end_host_sessions(&mut self, reason: &str, result: &str) {
+        // Not a failed attempt to guess the password.
         self.host_auth_deadline = None;
+        while let Some(id) = self.host_session.as_ref().map(|s| s.session_id.clone()) {
+            self.send_host_control(ClientMessage::CloseSession {
+                session_id: id.clone(),
+                reason: reason.to_owned(),
+            });
+            self.finish_host_session(&id, result);
+        }
+    }
+
+    fn finish_host_session(&mut self, session_id: &str, result: &str) {
+        let is_it = |session: &mut HostSession| session.session_id == session_id;
+        if let Some(session) = self.host_previous.take_if(is_it) {
+            self.forget_active_session(&session, result);
+        } else if let Some(session) = self.host_session.take_if(is_it) {
+            if session.started_at.is_some() {
+                self.forget_active_session(&session, result);
+            } else {
+                if self.host_auth_deadline.is_some() {
+                    self.auth_failures.push_back(Instant::now());
+                }
+                self.log_ended_session(&session, result);
+                // Nothing changed for the one in control.
+                self.host_session = self.host_previous.take();
+                if let Some(session) = &self.host_session {
+                    self.host_status = connected_status(session.allow_control).to_owned();
+                }
+            }
+            self.host_pake = None;
+            self.host_code = None;
+            self.host_auth_deadline = None;
+        }
         self.clear_crypto(session_id);
+    }
+
+    fn forget_active_session(&mut self, session: &HostSession, result: &str) {
+        lock(&self.host_media.input).revoke();
+        lock(&self.host_media.session).take_if(|id| *id == session.session_id);
+        self.clear_crypto(&session.session_id);
+        self.log_ended_session(session, result);
+    }
+
+    fn log_ended_session(&self, session: &HostSession, result: &str) {
+        let _ = audit::log_event(
+            self.config.device_id.as_deref(),
+            Some(&session.session_id),
+            &session.controller_name,
+            result,
+            session.started_at.map(|start| start.elapsed()),
+        );
     }
 
     fn clear_crypto(&mut self, session_id: &str) {
@@ -1969,7 +2056,12 @@ fn main() -> eframe::Result {
         Box::new(|cc| {
             ui::configure_theme(&cc.egui_ctx);
             configure_chinese_font(&cc.egui_ctx);
-            Ok(Box::new(RemoteDeskApp::load(cc.egui_ctx.clone())))
+            let app = RemoteDeskApp::load(cc.egui_ctx.clone());
+            let can_take_over = app.can_take_over.clone();
+            thread::spawn(move || {
+                can_take_over.store(session::can_take_over(), Ordering::Relaxed);
+            });
+            Ok(Box::new(app))
         }),
     )
 }
@@ -2166,50 +2258,156 @@ mod tests {
         );
     }
 
+    fn hosted(id: &str, started: bool) -> HostSession {
+        HostSession {
+            session_id: id.into(),
+            controller_name: id.into(),
+            allow_control: true,
+            started_at: started.then(Instant::now),
+            authenticated: started,
+            in_remote_desktop: false,
+            screen_lost: None,
+            taking_over: false,
+        }
+    }
+
+    /// An app whose messages to controllers end up in `sent`.
+    fn hosting(session: HostSession) -> Viewer {
+        let mut viewer = Viewer::new();
+        viewer.app.host_client = viewer.app.controller_client.take();
+        *lock(&viewer.app.host_media.session) = Some(session.session_id.clone());
+        lock(&viewer.app.host_media.input).allow(&session.session_id);
+        viewer.app.host_session = Some(session);
+        viewer
+    }
+
+    /// The sessions that were told to end, and why.
+    fn closed(viewer: &mut Viewer) -> Vec<(String, String)> {
+        let mut closed = Vec::new();
+        while let Ok(message) = viewer.sent.try_recv() {
+            if let Outbound::Control(ClientMessage::CloseSession { session_id, reason }) = message {
+                closed.push((session_id, reason));
+            }
+        }
+        closed
+    }
+
     #[test]
     fn windows_remote_desktop_ends_the_hosted_session() {
-        let hosting = |in_remote_desktop| {
-            let mut viewer = Viewer::new();
-            viewer.app.host_client = viewer.app.controller_client.take();
-            viewer.app.host_session = Some(HostSession {
-                session_id: "session".into(),
-                controller_name: "test".into(),
-                allow_control: true,
-                started_at: Some(Instant::now()),
-                authenticated: true,
-                in_remote_desktop,
-                screen_lost: None,
-            });
-            viewer
-        };
-        let ended = |viewer: &mut Viewer| {
-            let told = matches!(
-                viewer.sent.try_recv(),
-                Ok(Outbound::Control(ClientMessage::CloseSession { reason, .. }))
-                    if reason == REMOTE_DESKTOP_REASON
-            );
-            assert_eq!(told, viewer.app.host_session.is_none());
-            told
-        };
+        let ended = || vec![("first".to_owned(), REMOTE_DESKTOP_REASON.to_owned())];
 
-        // Taken over from the physical screen.
-        let mut viewer = hosting(false);
+        // Someone signs in through Remote Desktop.
+        let mut viewer = hosting(hosted("first", true));
         viewer.app.end_if_remote_desktop_took_over(false, true);
         // A lock screen without Remote Desktop only pauses the session.
         viewer.app.end_if_remote_desktop_took_over(false, false);
-        assert!(!ended(&mut viewer));
+        assert!(closed(&mut viewer).is_empty());
         viewer.app.end_if_remote_desktop_took_over(true, true);
-        assert!(ended(&mut viewer));
+        assert_eq!(closed(&mut viewer), ended());
+        assert!(viewer.app.host_session.is_none());
+        assert!(lock(&viewer.app.host_media.session).is_none());
 
-        // Started inside Remote Desktop, whose window is then closed.
-        let mut viewer = hosting(true);
-        viewer.app.end_if_remote_desktop_took_over(true, true);
+        // Started inside Remote Desktop, whose window is then closed. Taking
+        // over needs longer than noticing that nothing is there any more.
+        for taking_over in [false, true] {
+            let mut session = hosted("first", true);
+            session.in_remote_desktop = true;
+            session.taking_over = taking_over;
+            let mut viewer = hosting(session);
+            viewer.app.end_if_remote_desktop_took_over(true, true);
+            viewer.app.end_if_remote_desktop_took_over(true, false);
+            assert!(closed(&mut viewer).is_empty());
+            let session = viewer.app.host_session.as_mut().unwrap();
+            *session.screen_lost.as_mut().unwrap() -= Duration::from_secs(4);
+            viewer.app.end_if_remote_desktop_took_over(true, false);
+            assert_eq!(closed(&mut viewer).is_empty(), taking_over);
+            if taking_over {
+                // It worked, but then someone signs in again.
+                viewer.app.end_if_remote_desktop_took_over(false, true);
+                viewer.app.end_if_remote_desktop_took_over(true, true);
+                assert_eq!(closed(&mut viewer), ended());
+            }
+        }
+
+        // Nobody loses patience while the password is being typed.
+        let mut session = hosted("first", false);
+        session.screen_lost = Instant::now().checked_sub(Duration::from_secs(60));
+        let mut viewer = hosting(session);
         viewer.app.end_if_remote_desktop_took_over(true, false);
-        assert!(!ended(&mut viewer));
-        let session = viewer.app.host_session.as_mut().unwrap();
-        *session.screen_lost.as_mut().unwrap() -= Duration::from_secs(4);
-        viewer.app.end_if_remote_desktop_took_over(true, false);
-        assert!(ended(&mut viewer));
+        assert!(viewer.app.host_session.is_some());
+    }
+
+    #[test]
+    fn the_next_controller_takes_over_only_once_it_is_verified() {
+        let offer = |viewer: &mut Viewer, id: &str| {
+            let offer = PendingOffer {
+                session_id: id.into(),
+                controller_name: id.into(),
+                unattended: false,
+            };
+            viewer.app.start_host_auth(offer, true);
+        };
+        let in_control = |viewer: &Viewer| lock(&viewer.app.host_media.session).clone();
+        let first = Some("first".to_owned());
+
+        // A wrong code changes nothing for the one in control.
+        let mut viewer = hosting(hosted("first", true));
+        offer(&mut viewer, "second");
+        assert_eq!(in_control(&viewer), first);
+        viewer.app.host_auth_deadline = Some(Instant::now());
+        viewer.app.expire_pending_auth();
+        assert_eq!(
+            closed(&mut viewer),
+            [("second".to_owned(), "驗證逾時".to_owned())]
+        );
+        assert_eq!(viewer.app.auth_failures.len(), 1);
+        assert_eq!(in_control(&viewer), first);
+        let session = viewer.app.host_session.as_ref().unwrap();
+        assert_eq!(session.session_id, "first");
+        assert!(viewer.app.host_previous.is_none());
+
+        // Claiming to be active without having been verified does not help.
+        offer(&mut viewer, "second");
+        let active = || {
+            NetEvent::Server(ServerMessage::SessionActive {
+                session_id: "second".into(),
+                allow_control: true,
+            })
+        };
+        let ctx = viewer.ctx.clone();
+        viewer.app.handle_host_event(&ctx, active());
+        assert_eq!(in_control(&viewer), first);
+        assert!(closed(&mut viewer).is_empty());
+
+        // The right one does.
+        viewer
+            .app
+            .handle_host_payload("second", Some(SecurePayload::AuthConfirm));
+        viewer.app.handle_host_event(&ctx, active());
+        assert_eq!(
+            closed(&mut viewer),
+            [("first".to_owned(), REPLACED_REASON.to_owned())]
+        );
+        assert_eq!(in_control(&viewer), Some("second".to_owned()));
+        assert!(viewer.app.host_previous.is_none());
+
+        // The transport reports the end of the replaced session afterwards.
+        viewer.app.handle_host_event(
+            &ctx,
+            NetEvent::Server(ServerMessage::SessionEnded {
+                session_id: "first".into(),
+                reason: "gone".into(),
+            }),
+        );
+        assert_eq!(in_control(&viewer), Some("second".to_owned()));
+        assert_eq!(viewer.app.host_status, connected_status(true));
+
+        // Stopping ends both the one in control and the one being verified.
+        offer(&mut viewer, "third");
+        viewer.app.stop_host();
+        let ended = closed(&mut viewer).into_iter().map(|(id, _)| id);
+        assert_eq!(ended.collect::<Vec<_>>(), ["third", "second"]);
+        assert_eq!(in_control(&viewer), None);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! LAN discovery and direct transport. Desktop payloads retain the same PAKE
 //! authentication and encrypted framing used by the relay transport.
 use std::{
+    collections::HashMap,
     net::SocketAddr,
     sync::{
         Arc,
@@ -22,11 +23,12 @@ use uuid::Uuid;
 
 use crate::{
     client::{ClientHandle, NetEvent, Outbound},
-    protocol::{ClientMessage, PROTOCOL_VERSION, ServerMessage},
+    protocol::{ClientMessage, PROTOCOL_VERSION, ServerMessage, split_relay_frame},
 };
 
 const PORT: u16 = 21119;
 const DISCOVERY_PORT: u16 = 21118;
+const MAX_PEERS: usize = 4;
 const PREFIX: &str = "REMOTEDESK-DISCOVER-1 ";
 
 pub fn spawn_status_probe(ids: Vec<String>) -> ClientHandle {
@@ -148,26 +150,69 @@ async fn host_loop(
         #[allow(unreachable_code)]
         Ok::<_, std::io::Error>(())
     });
+    // One peer may be in control while the next one is being verified.
+    let mut peers = HashMap::<String, mpsc::UnboundedSender<Outbound>>::new();
+    let mut tasks = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
-            command = outbound.recv() => if matches!(command, Some(Outbound::Stop) | None) { return Ok(()) },
+            command = outbound.recv() => match command {
+                Some(Outbound::Stop) | None => {
+                    // Peers still get what was sent to them before.
+                    peers.clear();
+                    let finished = async { while tasks.join_next().await.is_some() {} };
+                    let _ = tokio::time::timeout(Duration::from_secs(1), finished).await;
+                    return Ok(());
+                }
+                Some(Outbound::Binary(frame)) => {
+                    let peer = split_relay_frame(&frame).and_then(|(id, _)| peers.get(id));
+                    if let Some(peer) = peer {
+                        let _ = peer.send(Outbound::Binary(frame));
+                    }
+                }
+                Some(Outbound::Control(message)) => {
+                    let peer = message.session_id().and_then(|id| peers.get(id));
+                    if let Some(peer) = peer {
+                        let _ = peer.send(Outbound::Control(message));
+                    }
+                }
+            },
             result = discovery_tasks.join_next() => {
                 if let Some(result) = result { result??; }
                 anyhow::bail!("區網狀態服務已停止");
             },
+            Some(ended) = tasks.join_next(), if !tasks.is_empty() => {
+                if let Ok(session_id) = ended {
+                    peers.remove(&session_id);
+                }
+                busy.store(!peers.is_empty(), Ordering::Relaxed);
+                if peers.is_empty() {
+                    let _ = events.send(NetEvent::Status("區網在線，等待連線".into()));
+                }
+            }
             accepted = listener.accept() => {
                 let (stream, peer) = accepted?;
+                if tasks.len() >= MAX_PEERS {
+                    continue;
+                }
                 // Input and frames must not wait to be merged into packets.
                 let _ = stream.set_nodelay(true);
-                let _ = events.send(NetEvent::Status(format!("收到區網連線：{peer}")));
-                let outcome = tokio::time::timeout(Duration::from_secs(5), accept_async(stream)).await;
-                if let Ok(Ok(socket)) = outcome {
-                    busy.store(true, Ordering::Relaxed);
-                    let stop = serve_peer(socket, peer, &device_id, &mut outbound, &events).await?;
-                    busy.store(false, Ordering::Relaxed);
-                    if stop { return Ok(()); }
+                if peers.is_empty() {
+                    let _ = events.send(NetEvent::Status(format!("收到區網連線：{peer}")));
                 }
-                let _ = events.send(NetEvent::Status("區網在線，等待連線".into()));
+                let session_id = Uuid::new_v4().to_string();
+                let (to_peer, commands) = mpsc::unbounded_channel();
+                peers.insert(session_id.clone(), to_peer);
+                busy.store(true, Ordering::Relaxed);
+                let (device_id, events) = (device_id.clone(), events.clone());
+                tasks.spawn(async move {
+                    let accepting = tokio::time::timeout(Duration::from_secs(5), accept_async(stream));
+                    if let Ok(Ok(socket)) = accepting.await {
+                        if let Err(error) = serve_peer(socket, &session_id, &device_id, commands, &events).await {
+                            tracing::info!("LAN peer ended: {error:#}");
+                        }
+                    }
+                    session_id
+                });
             }
         }
     }
@@ -175,15 +220,15 @@ async fn host_loop(
 
 async fn serve_peer(
     socket: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
-    _peer: SocketAddr,
+    session_id: &str,
     device_id: &str,
-    outbound: &mut mpsc::UnboundedReceiver<Outbound>,
+    mut outbound: mpsc::UnboundedReceiver<Outbound>,
     events: &std_mpsc::Sender<NetEvent>,
-) -> Result<bool> {
+) -> Result<()> {
     let (mut tx, mut rx) = socket.split();
     let first = tokio::time::timeout(Duration::from_secs(5), rx.next()).await;
     let Some(Ok(Message::Text(text))) = first.ok().flatten() else {
-        return Ok(false);
+        return Ok(());
     };
     let Ok(ClientMessage::Connect {
         target_device_id,
@@ -192,12 +237,12 @@ async fn serve_peer(
         protocol_version,
     }) = serde_json::from_str::<ClientMessage>(&text)
     else {
-        return Ok(false);
+        return Ok(());
     };
     if target_device_id != device_id || protocol_version != PROTOCOL_VERSION {
-        return Ok(false);
+        return Ok(());
     }
-    let session_id = Uuid::new_v4().to_string();
+    let session_id = session_id.to_owned();
     send(
         &mut tx,
         &ServerMessage::SessionWaiting {
@@ -214,7 +259,7 @@ async fn serve_peer(
     loop {
         tokio::select! {
             command = outbound.recv() => match command {
-                Some(Outbound::Stop) | None => return Ok(true),
+                Some(Outbound::Stop) | None => return Ok(()),
                 Some(Outbound::Binary(bytes)) => if tx.send(Message::Binary(bytes.into())).await.is_err() { break },
                 Some(Outbound::Control(message)) => {
                     let translated = match message {
@@ -258,7 +303,7 @@ async fn serve_peer(
         session_id,
         reason: "區網連線中斷".into(),
     }));
-    Ok(false)
+    Ok(())
 }
 
 async fn send<S>(tx: &mut S, message: &ServerMessage) -> Result<()>
@@ -284,11 +329,10 @@ pub async fn discover(device_id: &str) -> Result<SocketAddr> {
                 _ = retry.tick() => { socket.send_to(query.as_bytes(), ("255.255.255.255", DISCOVERY_PORT)).await?; }
                 packet = socket.recv_from(&mut buf) => {
                     let (n, peer) = packet?;
-                    if buf[..n] == *expected.as_bytes() {
+                    // Whoever is using it makes way once we are verified.
+                    let busy = format!("{expected} BUSY");
+                    if buf[..n] == *expected.as_bytes() || buf[..n] == *busy.as_bytes() {
                         return Ok::<_, std::io::Error>(SocketAddr::new(peer.ip(), PORT));
-                    }
-                    if buf[..n] == *format!("{expected} BUSY").as_bytes() {
-                        return Err(std::io::Error::other("裝置正在使用中，請稍後重試"));
                     }
                 }
             }
@@ -395,6 +439,28 @@ mod tests {
             &buf[..n],
             format!("{PREFIX}ABCDEF123456 {PORT} BUSY").as_bytes()
         );
+        // The next controller gets its own session in the meantime.
+        let next = crate::client::spawn_lan_controller("ABCDEF123456".into(), "next".into(), false);
+        let second = loop {
+            match host.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+                NetEvent::Server(ServerMessage::SessionOffer { session_id, .. }) => {
+                    break session_id;
+                }
+                _ => continue,
+            }
+        };
+        assert_ne!(second, session_id);
+        let frame = crate::protocol::encode_relay_frame(&second, b"for the second");
+        host.outbound.send(Outbound::Binary(frame.clone())).unwrap();
+        loop {
+            match next.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+                NetEvent::Binary(received) => {
+                    assert_eq!(received, frame);
+                    break;
+                }
+                _ => continue,
+            }
+        }
         host.outbound
             .send(Outbound::Control(ClientMessage::CloseSession {
                 session_id,

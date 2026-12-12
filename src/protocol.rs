@@ -176,6 +176,24 @@ pub enum MouseButton {
     Middle,
 }
 
+impl ClientMessage {
+    pub fn session_id(&self) -> Option<&str> {
+        match self {
+            Self::Respond { session_id, .. }
+            | Self::SessionReady { session_id, .. }
+            | Self::PakeMessage { session_id, .. }
+            | Self::PeerCandidate { session_id, .. }
+            | Self::PeerEndpoint { session_id, .. }
+            | Self::SessionActive { session_id }
+            | Self::CloseSession { session_id, .. } => Some(session_id),
+            Self::RegisterHost { .. }
+            | Self::Connect { .. }
+            | Self::StatusRequest { .. }
+            | Self::Ping => None,
+        }
+    }
+}
+
 pub fn encode_relay_frame(session_id: &str, encrypted_payload: &[u8]) -> Vec<u8> {
     let mut frame = Vec::with_capacity(SESSION_PREFIX_LEN + encrypted_payload.len());
     frame.extend_from_slice(session_id.as_bytes());

@@ -235,7 +235,8 @@ async fn client_loop(
         }
 
         let (direct_events, mut direct_rx) = mpsc::channel::<crate::p2p::Event>(12);
-        let mut direct: Option<crate::p2p::DirectSession> = None;
+        // A host verifies the next controller while one is still in control.
+        let mut directs = std::collections::HashMap::<String, crate::p2p::DirectSession>::new();
         let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
         let mut last_received = tokio::time::Instant::now();
         loop {
@@ -244,9 +245,9 @@ async fn client_loop(
                     if last_received.elapsed() > Duration::from_secs(35) { break; }
                     if send_text(&mut socket_tx, ClientMessage::Ping).await.is_err() { break; }
                 }
-                event = direct_rx.recv(), if direct.is_some() => {
+                event = direct_rx.recv() => {
                     let Some(event) = event else { break; };
-                    if !direct.as_ref().is_some_and(|d| d.session_id == event.session_id) { continue; }
+                    if !directs.contains_key(&event.session_id) { continue; }
                     use crate::p2p::EventKind;
                     match event.kind {
                         EventKind::Local(info) => {
@@ -261,8 +262,8 @@ async fn client_loop(
                         }
                         EventKind::Failed(reason) => {
                             let _ = send_text(&mut socket_tx, ClientMessage::CloseSession { session_id: event.session_id.clone(), reason: reason.clone() }).await;
+                            directs.remove(&event.session_id);
                             let _ = event_tx.send(NetEvent::Server(ServerMessage::SessionEnded { session_id: event.session_id, reason }));
-                            direct = None;
                             if matches!(role, ClientRole::Controller { .. }) { return Ok(()); }
                         }
                     }
@@ -271,7 +272,16 @@ async fn client_loop(
                     match outgoing {
                         Some(Outbound::Stop) | None => return Ok(()),
                         Some(Outbound::Control(message)) => {
-                            if matches!(message, ClientMessage::CloseSession { .. }) { direct = None; }
+                            // The peer learns the reason from the service. Closing the direct
+                            // connection at once would reach it first, as an unexplained error.
+                            if let ClientMessage::CloseSession { session_id, .. } = &message {
+                                if let Some(direct) = directs.remove(session_id) {
+                                    tokio::spawn(async move {
+                                        tokio::time::sleep(Duration::from_millis(500)).await;
+                                        drop(direct);
+                                    });
+                                }
+                            }
                             if send_text(&mut socket_tx, message).await.is_err() {
                                 break;
                             }
@@ -279,11 +289,9 @@ async fn client_loop(
                         Some(Outbound::Binary(bytes)) => {
                             if url == "lan://discover" {
                                 if socket_tx.send(Message::Binary(bytes.into())).await.is_err() { break; }
-                            } else if let Some(session) = direct.as_ref() {
-                                if crate::protocol::split_relay_frame(&bytes).is_some_and(|(sid,_)| sid == session.session_id) {
-                                    if !matches!(tokio::time::timeout(Duration::from_secs(10), session.packets.send(bytes)).await, Ok(Ok(()))) { break; }
-                                }
-                            } else {
+                            } else if let Some(session) = crate::protocol::split_relay_frame(&bytes).and_then(|(sid,_)| directs.get(sid)) {
+                                if !matches!(tokio::time::timeout(Duration::from_secs(10), session.packets.send(bytes)).await, Ok(Ok(()))) { break; }
+                            } else if directs.is_empty() {
                                 let _ = event_tx.send(NetEvent::Status("P2P 尚未建立，未傳送畫面資料".into()));
                             }
                         }
@@ -297,17 +305,17 @@ async fn client_loop(
                                 Ok(message) => {
                                     match &message {
                                         ServerMessage::SessionAccepted { session_id, .. } if url != "lan://discover" => {
-                                            if direct.is_none() {
-                                                direct = Some(crate::p2p::spawn(session_id.clone(), matches!(role, ClientRole::Host { .. }), direct_events.clone()));
-                                            }
+                                            directs.entry(session_id.clone()).or_insert_with(|| {
+                                                crate::p2p::spawn(session_id.clone(), matches!(role, ClientRole::Host { .. }), direct_events.clone())
+                                            });
                                         }
                                         ServerMessage::PeerEndpoint { session_id, addresses, certificate } => {
-                                            if let Some(d) = direct.as_mut().filter(|d| d.session_id == *session_id) {
+                                            if let Some(d) = directs.get_mut(session_id) {
                                                 if let Some(peer) = d.peer.take() { let _ = peer.send(crate::p2p::PeerInfo { addresses: addresses.clone(), certificate: certificate.clone() }); }
                                             }
                                             continue;
                                         }
-                                        ServerMessage::SessionRejected { .. } | ServerMessage::SessionEnded { .. } => { direct = None; }
+                                        ServerMessage::SessionRejected { session_id, .. } | ServerMessage::SessionEnded { session_id, .. } => { directs.remove(session_id); }
                                         _ => {}
                                     }
                                     if let ServerMessage::Registered { device_id, token, .. } = &message {
@@ -338,9 +346,9 @@ async fn client_loop(
                 }
             }
         }
-        if let Some(session) = direct.take() {
+        for session_id in directs.into_keys() {
             let _ = event_tx.send(NetEvent::Server(ServerMessage::SessionEnded {
-                session_id: session.session_id.clone(),
+                session_id,
                 reason: "協調連線中斷，P2P 工作階段已關閉".into(),
             }));
         }
@@ -554,6 +562,61 @@ mod tests {
                 ..
             })
         ));
+        // The next controller connects while this one is in control, and stays
+        // connected when the host ends the earlier session.
+        let next = spawn_controller(url.clone(), device_id.clone(), "next".into(), true);
+        let offer = wait(&host, |e| {
+            matches!(e, NetEvent::Server(ServerMessage::SessionOffer { .. }))
+        })
+        .await;
+        let NetEvent::Server(ServerMessage::SessionOffer {
+            session_id: second, ..
+        }) = offer
+        else {
+            unreachable!()
+        };
+        host.outbound
+            .send(Outbound::Control(ClientMessage::Respond {
+                session_id: second.clone(),
+                accepted: true,
+                allow_control: true,
+                reason: None,
+            }))
+            .unwrap();
+        wait(&host, |e| matches!(e, NetEvent::DirectConnected(_))).await;
+        wait(&next, |e| matches!(e, NetEvent::DirectConnected(_))).await;
+        for (id, viewer) in [(&session_id, &controller), (&second, &next)] {
+            let frame = encode_relay_frame(id, b"for one viewer");
+            host.outbound.send(Outbound::Binary(frame.clone())).unwrap();
+            let event = wait(viewer, |e| matches!(e, NetEvent::Binary(_))).await;
+            assert!(matches!(event, NetEvent::Binary(received) if received == frame));
+        }
+        host.outbound
+            .send(Outbound::Control(ClientMessage::CloseSession {
+                session_id: session_id.clone(),
+                reason: "replaced".into(),
+            }))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match controller.events.try_recv() {
+                    Ok(NetEvent::Server(ServerMessage::SessionEnded { reason, .. })) => {
+                        assert_eq!(reason, "replaced");
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            }
+        })
+        .await
+        .expect("the first controller is told");
+        let frame = encode_relay_frame(&second, b"still connected");
+        host.outbound.send(Outbound::Binary(frame.clone())).unwrap();
+        let event = wait(&next, |e| matches!(e, NetEvent::Binary(_))).await;
+        assert!(matches!(event, NetEvent::Binary(received) if received == frame));
+        let _ = next.outbound.send(Outbound::Stop);
+
         // A raw WebSocket cannot use the signaling service as a payload relay.
         let (mut raw, _) = connect_async_with_config(format!("{url}/ws"), None, true)
             .await
