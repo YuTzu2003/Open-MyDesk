@@ -7,6 +7,7 @@ pub mod crypto;
 pub mod database;
 pub mod history;
 pub mod host;
+pub mod keyboard;
 pub mod lan;
 pub mod p2p;
 pub mod peers;

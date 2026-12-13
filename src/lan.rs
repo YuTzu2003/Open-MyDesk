@@ -13,6 +13,7 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 use futures_util::{SinkExt, StreamExt};
 use tokio::{
     net::{TcpListener, UdpSocket},
@@ -38,6 +39,109 @@ fn known(ids: &Ids, id: &str) -> bool {
 }
 
 const PREFIX: &str = "REMOTEDESK-DISCOVER-1 ";
+
+/// Asks everyone who they are. The question is as long as any answer, so that
+/// nobody can use this computer to send more to a third one than they sent.
+const WHO: &str = "OPEN-MYDESK-WHO-1 ";
+const HERE: &str = "OPEN-MYDESK-HERE-1 ";
+const WHO_LENGTH: usize = 400;
+const MAX_FOUND: usize = 100;
+
+/// What a computer tells everyone in the local network about itself.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Found {
+    pub id: String,
+    pub name: String,
+    pub system: String,
+    #[serde(default)]
+    pub busy: bool,
+}
+
+/// `None` keeps this computer out of the lists of others.
+pub type Card = Arc<Mutex<Option<Found>>>;
+
+impl Found {
+    pub fn this_computer(id: &str, name: &str) -> Self {
+        let system = match std::env::consts::OS {
+            "windows" => "Windows",
+            "macos" => "macOS",
+            _ => "Linux",
+        };
+        Self {
+            id: id.to_owned(),
+            name: shorten(name, 40),
+            system: system.to_owned(),
+            busy: false,
+        }
+    }
+
+    fn answer(&self, busy: bool) -> Option<Vec<u8>> {
+        let told = Self {
+            busy,
+            ..self.clone()
+        };
+        let answer = format!("{HERE}{}", serde_json::to_string(&told).ok()?);
+        (answer.len() <= WHO_LENGTH).then(|| answer.into_bytes())
+    }
+
+    fn parse(packet: &[u8]) -> Option<Self> {
+        let json = std::str::from_utf8(packet).ok()?.strip_prefix(HERE)?;
+        let found: Self = serde_json::from_str(json).ok()?;
+        Some(Self {
+            id: crate::peers::normalize_id(&found.id).ok()?,
+            name: shorten(&found.name, 40),
+            system: shorten(&found.system, 20),
+            busy: found.busy,
+        })
+    }
+}
+
+fn shorten(text: &str, most: usize) -> String {
+    let text = text.chars().filter(|c| !c.is_control());
+    text.take(most).collect::<String>().trim().to_owned()
+}
+
+/// Everyone who answers within two seconds, by name.
+pub fn find_all() -> std_mpsc::Receiver<Vec<Found>> {
+    let (sender, receiver) = std_mpsc::channel();
+    thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        let found = runtime.map(|runtime| runtime.block_on(ask_everyone("255.255.255.255")));
+        let _ = sender.send(found.ok().and_then(Result::ok).unwrap_or_default());
+    });
+    receiver
+}
+
+async fn ask_everyone(address: &str) -> Result<Vec<Found>> {
+    let socket = UdpSocket::bind("0.0.0.0:0").await?;
+    socket.set_broadcast(true)?;
+    let question = format!("{WHO:<WHO_LENGTH$}");
+    let mut found = HashMap::<String, Found>::new();
+    let mut buffer = [0u8; 1024];
+    let mut again = tokio::time::interval(Duration::from_millis(600));
+    let end = tokio::time::sleep(Duration::from_secs(2));
+    tokio::pin!(end);
+    loop {
+        tokio::select! {
+            _ = &mut end => break,
+            _ = again.tick() => {
+                let _ = socket.send_to(question.as_bytes(), (address, DISCOVERY_PORT)).await;
+            }
+            (length, _) = receive(&socket, &mut buffer) => {
+                if let Some(one) = Found::parse(&buffer[..length])
+                    && (found.len() < MAX_FOUND || found.contains_key(&one.id))
+                {
+                    found.insert(one.id.clone(), one);
+                }
+            }
+        }
+    }
+    let mut found: Vec<Found> = found.into_values().collect();
+    found.sort_by(|a, b| (a.name.to_lowercase(), &a.id).cmp(&(b.name.to_lowercase(), &b.id)));
+    Ok(found)
+}
 
 pub fn spawn_status_probe(ids: Vec<String>) -> ClientHandle {
     let (outbound, mut commands) = mpsc::unbounded_channel();
@@ -94,7 +198,7 @@ pub fn spawn_status_probe(ids: Vec<String>) -> ClientHandle {
 }
 
 /// Answers to all of `ids`, which may change meanwhile.
-pub fn spawn_host(ids: Ids) -> ClientHandle {
+pub fn spawn_host(ids: Ids, card: Card) -> ClientHandle {
     let (out_tx, out_rx) = mpsc::unbounded_channel();
     let (event_tx, event_rx) = std_mpsc::channel();
     thread::spawn(move || {
@@ -103,7 +207,7 @@ pub fn spawn_host(ids: Ids) -> ClientHandle {
             .build();
         match rt {
             Ok(rt) => {
-                if let Err(error) = rt.block_on(host_loop(ids, out_rx, event_tx.clone())) {
+                if let Err(error) = rt.block_on(host_loop(ids, card, out_rx, event_tx.clone())) {
                     let _ = event_tx.send(NetEvent::Status(format!("區網服務啟動失敗：{error:#}")));
                 }
             }
@@ -121,6 +225,7 @@ pub fn spawn_host(ids: Ids) -> ClientHandle {
 
 async fn host_loop(
     ids: Ids,
+    card: Card,
     mut outbound: mpsc::UnboundedReceiver<Outbound>,
     events: std_mpsc::Sender<NetEvent>,
 ) -> Result<()> {
@@ -140,6 +245,14 @@ async fn host_loop(
         loop {
             let (n, sender) = receive(&discovery, &mut buf).await;
             if let Ok(query) = std::str::from_utf8(&buf[..n]) {
+                if n >= WHO_LENGTH && query.starts_with(WHO) {
+                    let card = card.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                    let busy = discovery_busy.load(Ordering::Relaxed);
+                    if let Some(answer) = card.and_then(|card| card.answer(busy)) {
+                        let _ = discovery.send_to(&answer, sender).await;
+                    }
+                    continue;
+                }
                 let asked = query.strip_prefix(PREFIX);
                 if let Some(id) = asked.filter(|id| known(&discovery_ids, id)) {
                     let suffix = if discovery_busy.load(Ordering::Relaxed) {
@@ -368,11 +481,24 @@ mod tests {
     use super::*;
     use futures_util::{SinkExt, StreamExt};
 
+    #[test]
+    fn answers_are_never_longer_than_the_question() {
+        let longest = Found::this_computer("ABCDEF123456", &"電".repeat(200));
+        let answer = longest.answer(true).unwrap();
+        assert!(answer.len() <= WHO_LENGTH);
+        let found = Found::parse(&answer).unwrap();
+        assert!(found.busy && found.name.chars().count() == 40);
+        assert!(Found::parse(b"OPEN-MYDESK-HERE-1 {}").is_none());
+        let bad = br#"OPEN-MYDESK-HERE-1 {"id":"../x","name":"a","system":"b"}"#;
+        assert!(Found::parse(bad).is_none());
+    }
+
     #[tokio::test]
     async fn lan_discovery_and_approval_flow() {
         let id = "ABCDEF123456".to_owned();
         let ids = vec!["OTHERID12345".to_owned(), id.clone()];
-        let host = spawn_host(Arc::new(Mutex::new(ids)));
+        let card = Card::default();
+        let host = spawn_host(Arc::new(Mutex::new(ids)), card.clone());
         let status = host.events.recv_timeout(Duration::from_secs(3)).unwrap();
         assert!(
             matches!(status, NetEvent::Status(ref s) if s.contains("區網在線")),
@@ -393,6 +519,21 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(&buf[..n], format!("{PREFIX}{id} {PORT}").as_bytes());
+
+        // Who wants to be found is, and nobody else. Short questions, which
+        // could be abused, get no answer.
+        assert!(ask_everyone("127.0.0.1").await.unwrap().is_empty());
+        let me = Found::this_computer(&id, "辦公室\n主機");
+        *card.lock().unwrap() = Some(me.clone());
+        assert_eq!(ask_everyone("127.0.0.1").await.unwrap(), [me]);
+        let short = WHO.as_bytes();
+        discovery
+            .send_to(short, ("127.0.0.1", DISCOVERY_PORT))
+            .await
+            .unwrap();
+        let silent = Duration::from_millis(300);
+        let answer = tokio::time::timeout(silent, discovery.recv_from(&mut buf));
+        assert!(answer.await.is_err());
 
         let (mut socket, _) = tokio_tungstenite::connect_async(format!("ws://127.0.0.1:{PORT}/ws"))
             .await

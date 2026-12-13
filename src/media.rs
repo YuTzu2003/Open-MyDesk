@@ -352,7 +352,21 @@ impl HostMedia {
                 self.tell(&outbound, session, &format!("{mode}（{problem}）"));
                 continue;
             };
-            let Some(bitrate) = lock(&self.flow).bitrate() else {
+            let (bitrate, resync) = {
+                let mut flow = lock(&self.flow);
+                let resync = flow.recover_stalled();
+                (flow.bitrate(), resync)
+            };
+            if resync {
+                if lock(&self.flow).consecutive_stalls >= 2 {
+                    *lock(&self.problem) = "影片連線暫停，已切換相容模式".to_owned();
+                    *lock(&self.plain) = Some(session.to_owned());
+                    encoder = None;
+                    continue;
+                }
+                self.keyframe.store(true, Ordering::Relaxed);
+            }
+            let Some(bitrate) = bitrate else {
                 // The network or the viewer is behind. Skipping frames before
                 // they are encoded keeps the delay short and the video intact.
                 thread::sleep(Duration::from_millis(2));
@@ -528,6 +542,7 @@ struct Flow {
     current: u32,
     adjusted: Instant,
     slow: bool,
+    consecutive_stalls: u32,
 }
 
 impl Flow {
@@ -542,6 +557,7 @@ impl Flow {
             current: Self::START,
             adjusted: Instant::now(),
             slow: false,
+            consecutive_stalls: 0,
         }
     }
 
@@ -554,12 +570,27 @@ impl Flow {
         self.waiting.push_back((sequence, Instant::now()));
     }
 
+    /// A missing acknowledgement must not stop the stream forever.
+    fn recover_stalled(&mut self) -> bool {
+        if self.waiting.front().is_some_and(|(_, sent)| sent.elapsed() >= Duration::from_secs(3)) {
+            self.waiting.clear();
+            self.fastest = None;
+            self.current = (self.current / 2).max(Self::MINIMUM);
+            self.adjusted = Instant::now();
+            self.slow = false;
+            self.consecutive_stalls += 1;
+            return true;
+        }
+        false
+    }
+
     fn acknowledged(&mut self, sequence: u32) {
         let Some(index) = self.waiting.iter().position(|(s, _)| *s == sequence) else {
             return;
         };
         let delay = self.waiting[index].1.elapsed();
         self.waiting.drain(..=index);
+        self.consecutive_stalls = 0;
         // Drifts upwards, so that a route that became longer is accepted.
         let fastest = self
             .fastest
@@ -1169,6 +1200,63 @@ impl GlVideo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stalled_acknowledgement_recovers_and_late_ack_is_ignored() {
+        let mut flow = Flow::new();
+        flow.sent(1);
+        flow.waiting[0].1 -= Duration::from_secs(4);
+        assert!(flow.recover_stalled());
+        assert_eq!(flow.bitrate(), Some(Flow::START / 2));
+        flow.sent(2);
+        flow.acknowledged(1);
+        assert_eq!(flow.waiting.len(), 1);
+        flow.acknowledged(2);
+        assert!(flow.waiting.is_empty());
+        assert!(!flow.recover_stalled());
+    }
+
+    #[test]
+    fn host_processes_authenticated_input_without_a_ui_frame() {
+        use remotedesk::crypto::SecureChannel;
+        let session = "background-session";
+        let crypto = SharedCrypto::default();
+        lock(&crypto).insert(
+            session.to_owned(),
+            SecureChannel::from_shared_secret(b"test secret", session, true).unwrap(),
+        );
+        let host = HostMedia::new(
+            crypto,
+            Share::new(false),
+            VideoSettings { max_height: 1080, fps: 30 },
+            55,
+        );
+        {
+            let mut input = lock(&host.input);
+            input.enigo = None;
+            input.allow(session);
+        }
+        let mut controller =
+            SecureChannel::from_shared_secret(b"test secret", session, false).unwrap();
+        let input = SecurePayload::Input(InputAction::Key { virtual_key: 0x41, pressed: true });
+        let packet = controller.seal_bytes(session, &serde_json::to_vec(&input).unwrap()).unwrap();
+        assert!(host.receive(session, &packet).is_none());
+        assert!(lock(&host.input).keys.contains(&0x41));
+    }
+
+    #[test]
+    fn repeated_stalls_trigger_fallback_and_progress_resets_count() {
+        let mut flow = Flow::new();
+        for sequence in 1..=2 {
+            flow.sent(sequence);
+            flow.waiting[0].1 -= Duration::from_secs(4);
+            assert!(flow.recover_stalled());
+        }
+        assert_eq!(flow.consecutive_stalls, 2);
+        flow.sent(3);
+        flow.acknowledged(3);
+        assert_eq!(flow.consecutive_stalls, 0);
+    }
 
     #[test]
     fn flow_skips_frames_and_lowers_the_bitrate_when_acks_stop() {

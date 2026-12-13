@@ -20,7 +20,9 @@ use remotedesk::{
     config::AppConfig,
     crypto::SecureChannel,
     history::{self, History, Outcome},
-    host, lan,
+    host,
+    keyboard::Grab,
+    lan,
     peers::{self, PeerStore},
     protocol::{
         ClientMessage, InputAction, MouseButton, PROTOCOL_VERSION, SecretKind, SecurePayload,
@@ -133,6 +135,10 @@ struct ComputersUi {
     thumbnails: HashMap<String, Option<TextureHandle>>,
     monitor: Option<ClientHandle>,
     lan_probe: Option<ClientHandle>,
+    /// Who is around in the local network, as of the last search.
+    found: Vec<lan::Found>,
+    searched: Option<Instant>,
+    searching: Option<Receiver<Vec<lan::Found>>>,
     states: HashMap<String, Presence>,
     last_refresh: Option<Instant>,
     search: String,
@@ -155,6 +161,9 @@ impl ComputersUi {
             message,
             monitor: None,
             lan_probe: None,
+            found: Vec::new(),
+            searched: None,
+            searching: None,
             states: HashMap::new(),
             last_refresh: None,
             search: String::new(),
@@ -253,6 +262,8 @@ struct RemoteDeskApp {
     host_status: String,
     /// How this computer can be reached, while no session says more.
     host_ready: String,
+    /// What the local network is told about this computer.
+    card: lan::Card,
     controller_status: String,
     incoming_offer: Option<PendingOffer>,
     host_pake: Option<HostPake>,
@@ -308,6 +319,16 @@ struct RemoteDeskApp {
     remote_focus: bool,
     local_ime_text: String,
     ime_composing: bool,
+    /// The other computer gets the keys as they are pressed, and its own input
+    /// method makes text of them. Otherwise that of this computer does.
+    bare_keys: bool,
+    grab: Option<Grab>,
+    /// What is being composed, and where the last click was, near which that
+    /// and the choices of the input method are shown.
+    composing: String,
+    typing_spot: Option<Pos2>,
+    /// The click on a menu took the keyboard away, which is to come back.
+    refocus: bool,
     /// Wheel movement too small to send as a whole step yet.
     wheel_rest: egui::Vec2,
     forwarded_keys: HashSet<u16>,
@@ -539,6 +560,7 @@ impl RemoteDeskApp {
             controller_client: None,
             host_status: "尚未啟用".to_owned(),
             host_ready: String::new(),
+            card: lan::Card::default(),
             controller_status: "尚未連線".to_owned(),
             incoming_offer: None,
             host_pake: None,
@@ -580,6 +602,11 @@ impl RemoteDeskApp {
             remote_focus: false,
             local_ime_text: String::new(),
             ime_composing: false,
+            bare_keys: true,
+            grab: None,
+            composing: String::new(),
+            typing_spot: None,
+            refocus: false,
             wheel_rest: egui::Vec2::ZERO,
             forwarded_keys: HashSet::new(),
             forwarded_mouse: HashSet::new(),
@@ -648,7 +675,40 @@ impl RemoteDeskApp {
         self.host_ready = "正在啟動…".to_owned();
         self.host_status.clone_from(&self.host_ready);
         let lan_ids = self.config.lan_device_id.clone().into_iter().collect();
-        self.serve(host::spawn(lan_ids, server));
+        self.update_card();
+        self.serve(host::spawn(lan_ids, self.card.clone(), server));
+    }
+
+    fn update_card(&self) {
+        let name = &self.config.display_name;
+        let card = self
+            .current_id()
+            .filter(|_| self.config.discoverable)
+            .map(|id| lan::Found::this_computer(id, name));
+        *lock(&self.card) = card;
+    }
+
+    /// Looks around in the local network every now and then, while someone can
+    /// see the result.
+    fn search_nearby(&mut self) {
+        if let Some(searching) = &self.computers.searching {
+            match searching.try_recv() {
+                Ok(mut found) => {
+                    let own = [&self.config.lan_device_id, &self.config.device_id];
+                    found.retain(|one| !own.into_iter().flatten().any(|id| *id == one.id));
+                    self.computers.found = found;
+                    self.computers.searching = None;
+                }
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => self.computers.searching = None,
+            }
+        }
+        let recent = |searched: Instant| searched.elapsed() < Duration::from_secs(8);
+        if !self.computers.searched.is_some_and(recent) {
+            self.computers.searched = Some(Instant::now());
+            self.computers.searching = Some(lan::find_all());
+            self.update_card();
+        }
     }
 
     fn stop_host(&mut self) {
@@ -1788,6 +1848,7 @@ impl RemoteDeskApp {
         {
             return;
         }
+        self.forward_strokes(&session_id);
         let events = ctx.input(|input| input.events.clone());
         let has_ime_event = events.iter().any(|event| {
             matches!(
@@ -1845,6 +1906,7 @@ impl RemoteDeskApp {
                         if inside || (!pressed && self.forwarded_mouse.contains(&button)) {
                             if pressed {
                                 self.forwarded_mouse.insert(button);
+                                self.typing_spot = Some(pos);
                                 if let Some((x, y)) = self.map_remote_point(pos) {
                                     self.send_input(InputAction::PointerMove { x, y });
                                 }
@@ -1882,12 +1944,14 @@ impl RemoteDeskApp {
                         self.remote_focus = focused;
                     }
                     self.ime_composing = now_composing;
+                    self.composing = text;
                 }
                 egui::Event::Ime(egui::ImeEvent::Commit(text)) => {
                     if !text.is_empty() && self.remote_focus {
                         self.send_input(InputAction::Text { value: text });
                     }
                     self.ime_composing = false;
+                    self.composing.clear();
                 }
                 egui::Event::Ime(egui::ImeEvent::DeleteSurrounding { .. }) => {
                     self.ime_composing = true;
@@ -1897,16 +1961,22 @@ impl RemoteDeskApp {
                     if !text.is_empty()
                         && !has_ime_commit
                         && !self.ime_composing
+                        && !self.bare_keys
                         && self.remote_focus =>
                 {
                     self.send_input(InputAction::Text { value: text });
                 }
                 egui::Event::Key {
                     key,
+                    physical_key,
                     pressed,
                     modifiers,
                     ..
                 } => {
+                    let raw = self.bare_keys;
+                    // Bare keys are those that were pressed, not what they mean
+                    // in the layout of this computer.
+                    let key = physical_key.filter(|_| raw).unwrap_or(key);
                     if let Some(vk) = key_to_vk(key) {
                         if is_modifier_vk(vk) {
                             continue;
@@ -1938,7 +2008,7 @@ impl RemoteDeskApp {
                         }
                         let text_key = is_text_key(key);
                         let shortcut = modifiers.ctrl || modifiers.alt || modifiers.command;
-                        if text_key && !shortcut {
+                        if text_key && !shortcut && !raw {
                             continue;
                         }
                         // Sent again while held: injected keys do not repeat.
@@ -1971,6 +2041,9 @@ impl RemoteDeskApp {
             self.last_ping_sent = Some(Instant::now());
         }
         let _ = session_id;
+        if std::mem::take(&mut self.refocus) {
+            self.remote_focus = true;
+        }
     }
 
     /// Whether the keyboard belongs to the other computer.
@@ -2028,8 +2101,80 @@ impl RemoteDeskApp {
     /// Whether something there belongs to the remote desktop, and not to the bar
     /// that lies over it.
     fn over_remote(&self, position: Pos2) -> bool {
+        // Menus and windows lie above the picture.
+        let layer = self.ctx.layer_id_at(position);
         self.remote_rect.is_some_and(|rect| rect.contains(position))
             && !self.session_bar.is_some_and(|bar| bar.contains(position))
+            && layer.is_none_or(|layer| layer.order == egui::Order::Background)
+    }
+
+    fn use_bare_keys(&mut self, bare: bool) {
+        // No key stays held that the other way of typing would not release.
+        self.release_controller_inputs();
+        self.ime_composing = false;
+        self.composing.clear();
+        self.bare_keys = bare;
+        self.remote_focus = true;
+        self.refocus = true;
+    }
+
+    /// Has Windows give all keys to the other computer, for as long as its
+    /// picture is what the person at this one works with.
+    fn hold_keyboard(&mut self, ctx: &egui::Context) {
+        let session = self.controller_started_at.is_some() && self.controller_allow_control;
+        if !session || !self.bare_keys {
+            self.grab = None;
+            return;
+        }
+        let used = self.typing_remotely()
+            && self.computers.showing.is_none()
+            && self.incoming_offer.is_none()
+            && ctx.input(|input| input.focused);
+        if self.grab.is_none() && used {
+            let ctx = ctx.clone();
+            self.grab = Grab::start(move || ctx.request_repaint());
+        }
+        match &self.grab {
+            Some(grab) if used => grab.hold(),
+            Some(grab) => grab.let_go(),
+            None => {}
+        }
+    }
+
+    /// What was typed since the last time.
+    fn forward_strokes(&mut self, session_id: &str) {
+        let Some(grab) = &self.grab else { return };
+        for (key, pressed) in grab.strokes.try_iter().collect::<Vec<_>>() {
+            self.forward_stroke(session_id, key, pressed);
+        }
+    }
+
+    fn forward_stroke(&mut self, session_id: &str, virtual_key: u16, pressed: bool) {
+        if !pressed {
+            if !self.forwarded_keys.remove(&virtual_key) {
+                return;
+            }
+        } else if !self.remote_focus {
+            return;
+        } else {
+            let control = [0x11, 0xA2, 0xA3].map(|key| self.forwarded_keys.contains(&key));
+            let paste = virtual_key == 0x56 && control.contains(&true);
+            // Without a shared clipboard, at least text gets across.
+            if paste && !self.share.connected(session_id) {
+                if let Some(value) = remotedesk::clipboard::text() {
+                    // Typed while Ctrl is down it would be shortcuts.
+                    self.release_controller_inputs();
+                    self.remote_focus = true;
+                    self.send_input(InputAction::Text { value });
+                }
+                return;
+            }
+            self.forwarded_keys.insert(virtual_key);
+        }
+        self.send_input(InputAction::Key {
+            virtual_key,
+            pressed,
+        });
     }
 
     fn send_pointer(&mut self, position: Option<Pos2>) {
@@ -2347,6 +2492,7 @@ impl eframe::App for RemoteDeskApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.refresh_computer_status();
         self.draw(ui);
+        self.hold_keyboard(ui.ctx());
         if self.page != Page::Control {
             self.release_controller_inputs();
         }
@@ -2599,7 +2745,7 @@ fn main() -> eframe::Result {
             Ok(None) => return Ok(()),
             Err(_) => None,
         };
-    let image = image::load_from_memory(include_bytes!("../assets/open-mydesk-icon.png"))
+    let image = image::load_from_memory(include_bytes!("../assets/open-mydesk-app-icon.png"))
         .expect("embedded application icon")
         .into_rgba8();
     let (width, height) = image.dimensions();
@@ -2853,6 +2999,8 @@ mod tests {
     #[test]
     fn control_survives_every_kind_of_input() {
         let mut viewer = Viewer::new();
+        viewer.app.use_bare_keys(false);
+        viewer.frame(vec![]);
         let center = viewer.app.remote_rect.unwrap().center();
         let still_controls = |viewer: &mut Viewer| {
             let typed = viewer.frame(vec![Event::Text("a".into())]);
@@ -2924,6 +3072,59 @@ mod tests {
             let keys = [(0x11, true), (code, true), (code, false), (0x11, false)];
             assert_eq!(sent, keys.map(|(code, pressed)| key_sent(code, pressed)));
         }
+    }
+
+    #[test]
+    fn the_other_computer_gets_the_keys_as_they_are() {
+        let mut viewer = Viewer::new();
+        viewer.app.use_bare_keys(true);
+        let session = viewer.app.controller_session_id.clone().unwrap();
+        // Switching the language over there, then typing with its input method.
+        let strokes = [(0x5B, true), (0x20, true), (0x20, false), (0x5B, false), (0xA0, true)];
+        let strokes = [&strokes[..], &[(0xA0, false), (0x53, true), (0x53, true), (0x53, false)]];
+        let strokes = strokes.concat();
+        for (key, pressed) in &strokes {
+            viewer.app.forward_stroke(&session, *key, *pressed);
+        }
+        let sent: Vec<_> = strokes.iter().map(|(key, down)| key_sent(*key, *down)).collect();
+        assert_eq!(viewer.frame(vec![]), sent);
+
+        // Keys that only reach the window are what was pressed, not what they
+        // mean in the layout of this computer, and make no text here.
+        let one = |pressed| Event::Key {
+            key: Key::Exclamationmark,
+            physical_key: Some(Key::Num1),
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::SHIFT,
+        };
+        let typed = viewer.frame(vec![one(true), Event::Text("!".into()), one(false)]);
+        assert_eq!(typed, [key_sent(0x31, true), key_sent(0x31, false)]);
+
+        // Nothing stays held when the keyboard goes back to this computer.
+        viewer.app.forward_stroke(&session, 0xA2, true);
+        viewer.frame(vec![Event::WindowFocused(false)]);
+        assert!(viewer.app.forwarded_keys.is_empty());
+        viewer.app.forward_stroke(&session, 0x41, true);
+        assert!(viewer.frame(vec![]).is_empty());
+    }
+
+    #[test]
+    fn text_can_be_composed_on_this_computer_instead() {
+        let mut viewer = Viewer::new();
+        viewer.app.use_bare_keys(false);
+        viewer.frame(vec![]);
+        let preedit = Event::Ime(ImeEvent::Preedit {
+            text: "ㄋㄧ".into(),
+            active_range_chars: None,
+        });
+        assert!(viewer.frame(vec![preedit]).is_empty());
+        assert_eq!(viewer.app.composing, "ㄋㄧ");
+        let commit = Event::Ime(ImeEvent::Commit("你".into()));
+        assert_eq!(viewer.frame(vec![commit]), [text("你")]);
+        assert!(viewer.app.composing.is_empty());
+        let letter = vec![key(Key::A, true), Event::Text("a".into()), key(Key::A, false)];
+        assert_eq!(viewer.frame(letter), [text("a")]);
     }
 
     #[test]
@@ -3127,13 +3328,14 @@ mod tests {
         viewer.app.config.lan_device_id = viewer.app.config.device_id.clone();
         host.app.config.set_password(Some("Right One 1")).unwrap();
         host.app.start_host();
-        let expected = if nearby {
-            "在線（僅限區域網路）"
+        // Another copy may hold the ports of the local network.
+        let expected: &[&str] = if nearby {
+            &["在線（僅限區域網路）"]
         } else {
-            "在線"
+            &["在線", "在線（跨網路）"]
         };
         wait([&mut host, &mut viewer], |host, _| {
-            host.app.host_status == expected
+            expected.contains(&host.app.host_status.as_str())
         });
         viewer.app.controller_target = host.app.current_id().unwrap().to_owned();
 

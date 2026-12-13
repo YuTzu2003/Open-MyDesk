@@ -69,8 +69,8 @@ fn key(way: Way) -> &'static str {
 }
 
 /// `lan_ids` are the IDs to answer to in the local network; the one that the
-/// server gives is added to them.
-pub fn spawn(lan_ids: Vec<String>, server: Option<Registration>) -> ClientHandle {
+/// server gives is added to them. `card` is for whoever asks there who is around.
+pub fn spawn(lan_ids: Vec<String>, card: lan::Card, server: Option<Registration>) -> ClientHandle {
     let ids = Arc::new(Mutex::new(lan_ids));
     let outputs = Outputs::default();
     let stopping = Arc::new(AtomicBool::new(false));
@@ -90,7 +90,7 @@ pub fn spawn(lan_ids: Vec<String>, server: Option<Registration>) -> ClientHandle
         let (ids, outputs, stopping) = (ids.clone(), outputs.clone(), stopping.clone());
         thread::spawn(move || {
             loop {
-                let client = lan::spawn_host(ids.clone());
+                let client = lan::spawn_host(ids.clone(), card.clone());
                 lock(&outputs).insert(key(Way::Lan), client.outbound.clone());
                 if stopping.load(Ordering::Relaxed) {
                     let _ = client.outbound.send(Outbound::Stop);

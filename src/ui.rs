@@ -9,6 +9,7 @@ use eframe::egui::{
 use remotedesk::{
     config::AppConfig,
     history::{Outcome, Record},
+    lan,
     peers::{self, Computer},
     protocol::ClientMessage,
     session,
@@ -119,7 +120,7 @@ impl RemoteDeskApp {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     logo(ui, 36.0);
-                    ui.label(RichText::new("Open-MyDesk").size(18.0).strong());
+                    wordmark(ui, 138.0);
                 });
                 ui.add_space(30.0);
                 for (page, label) in [(Page::Control, "我的工作區"), (Page::History, "連線紀錄")]
@@ -173,23 +174,58 @@ impl RemoteDeskApp {
         };
         let mut action = None;
         egui::Window::new("收到遠端連線請求")
+            .title_bar(false)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .frame(
+                Frame::new()
+                    .fill(SURFACE)
+                    .corner_radius(10.0)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .shadow(SHADOW),
+            )
             .show(ctx, |ui| {
-                ui.set_width(400.0);
-                ui.label(RichText::new(&offer.controller_name).size(20.0).strong());
-                ui.label("想要連線到這台電腦。接受後，對方可以操作滑鼠與鍵盤。");
-                ui.add_space(12.0);
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let width = (ui.available_width() - 8.0) / 2.0;
-                ui.horizontal(|ui| {
-                    if ui.add(primary("接受連線", width)).clicked() {
-                        action = Some(Some(true));
-                    }
-                    if ui.add(danger("拒絕", width)).clicked() {
-                        action = Some(None);
-                    }
+                ui.set_width(460.0);
+                Frame::new()
+                    .fill(SESSION_BAR)
+                    .corner_radius(CornerRadius { nw: 9, ne: 9, sw: 0, se: 0 })
+                    .inner_margin(Margin::symmetric(24, 16))
+                    .show(ui, |ui| {
+                        ui.set_width(412.0);
+                        ui.horizontal(|ui| {
+                            dot(ui, ONLINE);
+                            ui.label(RichText::new("連線請求").size(18.0).strong().color(Color32::WHITE));
+                        });
+                    });
+                Frame::new().inner_margin(Margin::symmetric(24, 22)).show(ui, |ui| {
+                    ui.set_width(412.0);
+                    ui.horizontal(|ui| {
+                        let (icon, _) = ui.allocate_exact_size(vec2(72.0, 72.0), Sense::hover());
+                        ui.painter().rect_filled(icon, 10.0, RAISED);
+                        monitor_icon(ui.painter(), icon.center(), MUTED);
+                        ui.add_space(12.0);
+                        ui.vertical(|ui| {
+                            ui.label(RichText::new("遠端裝置").size(13.0).color(MUTED));
+                            ui.add(egui::Label::new(
+                                RichText::new(&offer.controller_name).size(22.0).strong().color(TEXT)
+                            ).truncate());
+                            ui.label(RichText::new("想要連線到這台電腦").size(14.0).color(MUTED));
+                        });
+                    });
+                    ui.add_space(20.0);
+                    ui.label(RichText::new("接受後，對方可以觀看畫面並操作滑鼠和鍵盤。").color(MUTED));
+                    ui.add_space(20.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        let width = (ui.available_width() - 10.0) / 2.0;
+                        if ui.add_sized([width, 42.0], danger("拒絕", width)).clicked() {
+                            action = Some(None);
+                        }
+                        if ui.add_sized([width, 42.0], primary("接受連線", width)).clicked() {
+                            action = Some(Some(true));
+                        }
+                    });
                 });
             });
         match action {
@@ -319,17 +355,12 @@ impl RemoteDeskApp {
         // Once they agreed, or the password is being checked, nothing is left to do.
         let asking = !idle && !self.controller_unattended && self.controller_ready.is_none();
         let password_field = password && (idle || asking);
-        let name = self
-            .computers
-            .store
-            .as_ref()
-            .and_then(|store| store.computers().ok())
-            .and_then(|computers| {
-                let target = &self.controller_target;
-                computers.into_iter().find(|c| c.device_id == *target)
-            })
-            .map(|computer| computer.name)
-            .filter(|name| *name != self.controller_target);
+        let target = &self.controller_target;
+        let name = self.computer_name(target).or_else(|| {
+            let mut around = self.computers.found.iter();
+            let found = around.find(|found| found.id == *target)?;
+            Some(found.name.clone()).filter(|name| !name.is_empty())
+        });
         let (mut submit, mut cancel) = (false, false);
         egui::Modal::new(egui::Id::unique("connect-dialog"))
             .frame(card().inner_margin(24.0))
@@ -452,6 +483,7 @@ impl RemoteDeskApp {
         });
         ui.add_space(12.0);
         self.draw_tiles(ui);
+        self.draw_found(ui);
         if cfg!(windows) && !self.starts_with_windows {
             let text = "開機後自動在背景執行，不用打開程式也能連到這台電腦";
             if offer_row(ui, text, "啟用", true) {
@@ -761,6 +793,131 @@ impl RemoteDeskApp {
         }
     }
 
+    /// Whoever runs this app in the same local network.
+    fn draw_found(&mut self, ui: &mut Ui) {
+        self.search_nearby();
+        ui.add_space(12.0);
+        section_header(ui, "已發現的電腦", |ui| {
+            // It goes on by itself, which need not be seen all the time.
+            let searching = self.computers.searching.is_some() && self.computers.found.is_empty();
+            let label = if searching { "搜尋中…" } else { "重新搜尋" };
+            if ui.add_enabled(!searching, secondary(label, 104.0)).clicked() {
+                self.computers.searched = None;
+            }
+        });
+        if self.computers.found.is_empty() {
+            let rect = equal_row(ui, 1, 72.0)[0];
+            paint_card(ui, rect);
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "同一個區域網路中，開著 Open-MyDesk 的電腦會自動出現在這裡。",
+                egui::FontId::proportional(15.0),
+                MUTED,
+            );
+            return;
+        }
+        let gap = GAP;
+        let columns = (((ui.available_width() + gap) / (190.0 + gap)) as usize).clamp(1, 6);
+        ui.spacing_mut().item_spacing.y = gap;
+        for row in self.computers.found.clone().chunks(columns) {
+            let rects = equal_row(ui, columns, 132.0);
+            for (found, rect) in row.iter().zip(rects) {
+                self.draw_found_card(ui, rect, found);
+            }
+        }
+    }
+
+    fn draw_found_card(&mut self, ui: &mut Ui, rect: Rect, found: &lan::Found) {
+        let idle = self.controller_client.is_none();
+        let card = ui
+            .interact(rect, ui.scope_id().with(("found", &found.id)), Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("按一下就連線");
+        // The same computer always has the same color.
+        let shades = [
+            [(66, 62, 158), (38, 36, 92)],
+            [(52, 92, 160), (30, 52, 98)],
+            [(52, 112, 92), (30, 66, 56)],
+            [(122, 106, 52), (72, 62, 32)],
+            [(122, 58, 104), (72, 34, 62)],
+            [(44, 104, 122), (26, 60, 72)],
+        ];
+        let mix = |sum: usize, byte: u8| sum * 31 % 1009 + usize::from(byte);
+        let [light, dark] = shades[found.id.bytes().fold(7, mix) % shades.len()];
+        let color = |(red, green, blue): (u8, u8, u8)| Color32::from_rgb(red, green, blue);
+        let middle = color(light).lerp_to_gamma(color(dark), 0.5);
+        let painter = ui.painter();
+        painter.add(SHADOW.as_shape(rect, CornerRadius::ZERO));
+        painter.add(gradient(rect, [color(light), middle, middle, color(dark)]));
+        if card.hovered() {
+            let edge = Stroke::new(2.0, ACCENT);
+            painter.rect_stroke(rect, 0.0, edge, egui::StrokeKind::Inside);
+        }
+        let status = if found.busy { BUSY } else { ONLINE };
+        painter.circle_filled(rect.min + vec2(18.0, 23.0), 5.5, status);
+        let white = Color32::WHITE;
+        let name = if found.name.is_empty() { "未命名" } else { &found.name };
+        let line = |text: &str, font: egui::FontId, width: f32| {
+            let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, white);
+            job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+            painter.layout_job(job)
+        };
+        let title = line(name, bold(ui.ctx(), 17.0), rect.width() - 62.0);
+        painter.galley(rect.min + vec2(34.0, 12.0), title, white);
+        let state = if found.busy { "使用中" } else { "可連線" };
+        let small = egui::FontId::proportional(13.0);
+        let pale = Color32::from_white_alpha(200);
+        let at = rect.min + vec2(34.0, 36.0);
+        painter.text(at, egui::Align2::LEFT_TOP, state, small, pale);
+        let foot = rect.left_bottom();
+        let windows = found.system == "Windows";
+        if windows {
+            for (x, y) in [(0.0, 0.0), (8.0, 0.0), (0.0, 8.0), (8.0, 8.0)] {
+                let pane = foot + vec2(13.0 + x, -33.0 + y);
+                painter.rect_filled(Rect::from_min_size(pane, vec2(7.0, 7.0)), 0.0, white);
+            }
+        }
+        let left = if windows { 38.0 } else { 14.0 };
+        let font = egui::FontId::proportional(14.0);
+        let at = foot + vec2(left, -32.0);
+        painter.text(at, egui::Align2::LEFT_BOTTOM, &found.system, font, white);
+        let at = foot + vec2(left, -10.0);
+        let id = group_id(&found.id);
+        painter.text(at, egui::Align2::LEFT_BOTTOM, id, bold(ui.ctx(), 16.0), white);
+
+        let more = Rect::from_center_size(rect.right_top() + vec2(-19.0, 23.0), vec2(28.0, 30.0));
+        for y in [-5.5, 0.0, 5.5] {
+            painter.circle_filled(more.center() + vec2(0.0, y), 1.8, white);
+        }
+        let mut corner = ui.new_child(UiBuilder::new().id_salt(&found.id).max_rect(more));
+        let button = Button::new("")
+            .frame(false)
+            .min_size(more.size());
+        let (_, menu) = egui::containers::menu::MenuButton::from_button(button).ui(&mut corner, |ui| {
+            ui.set_min_width(120.0);
+            let connect = ui.add_enabled(idle, Button::new("連線")).clicked();
+            if ui.button("加入清單").clicked() {
+                self.controller_target = found.id.clone();
+                self.add_computer();
+                // It said its name, which is a good one to start from.
+                if let Some(renaming) = &mut self.computers.renaming {
+                    renaming.name.clone_from(&found.name);
+                }
+            }
+            if ui.button("複製 ID").clicked() {
+                ui.ctx().copy_text(found.id.clone());
+            }
+            connect
+        });
+        let chosen = menu.is_some_and(|menu| menu.inner);
+        if idle && (card.clicked() || chosen) {
+            self.controller_target = found.id.clone();
+            self.page = Page::Control;
+            self.connect();
+        }
+    }
+
     fn draw_tile(&mut self, ui: &mut Ui, rect: Rect, computer: &Computer) {
         let (status, color) = match self
             .computers
@@ -841,32 +998,26 @@ impl RemoteDeskApp {
         let ui = &mut tile;
         ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
 
-        let star = Rect::from_min_size(
+        let badge = Rect::from_min_size(
             pos2(rect.right() - 38.0, rect.top() + 6.0),
             vec2(32.0, 32.0),
         );
-        // Readable on any picture.
         ui.painter()
-            .circle_filled(star.center(), 15.0, Color32::from_white_alpha(225));
-        let (star_text, star_color, star_hint) = if computer.favorite {
-            ("★", BUSY, "取消收藏")
+            .circle_filled(badge.center(), 15.0, Color32::from_white_alpha(235));
+        if status == "離線" {
+            let stroke = Stroke::new(2.0, DANGER);
+            ui.painter().circle_stroke(badge.center(), 8.0, stroke);
+            ui.painter().line_segment([
+                badge.center() + vec2(-5.5, 5.5),
+                badge.center() + vec2(5.5, -5.5),
+            ], stroke);
+        } else if status == "狀態未知" {
+            ui.painter().text(badge.center(), egui::Align2::CENTER_CENTER, "?", egui::FontId::proportional(18.0), MUTED);
         } else {
-            ("☆", MUTED, "加入收藏")
-        };
-        if ui
-            .place(
-                star,
-                Button::new(RichText::new(star_text).size(18.0).color(star_color)).frame(false),
-            )
-            .on_hover_text(star_hint)
-            .clicked()
-        {
-            if let Some(store) = &self.computers.store {
-                if let Err(error) = store.favorite(&computer.device_id, !computer.favorite) {
-                    self.computers.message = format!("{error:#}");
-                }
-            }
+            ui.painter().circle_filled(badge.center(), 8.0, color);
         }
+        ui.interact(badge, ui.scope_id().with("status"), Sense::hover())
+            .on_hover_text(format!("{}（上線狀態，實際連線仍受網路影響）", status));
 
         ui.horizontal(|ui| {
             ui.set_height(28.0);
@@ -1089,6 +1240,13 @@ impl RemoteDeskApp {
     fn settings_security(&mut self, ui: &mut Ui) {
         settings_title(ui, "安全性");
         let configured = self.config.protected_password.is_some();
+        row(ui, "區域網路", |ui| {
+            let text = "讓同一個網路的電腦看到這台的名稱和 ID";
+            if ui.checkbox(&mut self.config.discoverable, text).changed() {
+                self.update_card();
+                self.save_config();
+            }
+        });
         row(ui, "永久密碼", |ui| {
             dot(ui, if configured { ONLINE } else { DANGER });
             ui.label(if configured {
@@ -1213,28 +1371,67 @@ impl RemoteDeskApp {
 
     /// One slim line above the picture: which computer it is, and its controls.
     fn draw_session_bar(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        let height = 36.0;
+        let height = 44.0;
         ui.horizontal(|ui| {
             ui.set_height(height);
             ui.spacing_mut().item_spacing.x = 0.0;
-            let id = group_id(&self.controller_target);
+            // Which computer it is, with the way out beside it.
             let name = self.computer_name(&self.controller_target);
-            let title = name.map_or(id.clone(), |name| format!("{name}　{id}"));
-            let text = egui::FontId::proportional(14.0);
-            let galley = ui
-                .painter()
-                .layout_no_wrap(title, text, Color32::from_gray(235));
-            let size = vec2(galley.size().x + 72.0, height);
+            let name = name.unwrap_or_else(|| "遠端電腦".to_owned());
+            let white = Color32::from_gray(245);
+            let mut job =
+                egui::text::LayoutJob::simple_singleline(name, bold(ui.ctx(), 17.0), white);
+            job.wrap = egui::text::TextWrapping::truncate_at_width(220.0);
+            let galley = ui.painter().layout_job(job);
+            let size = vec2(galley.size().x + 82.0, height);
             let (tab, _) = ui.allocate_exact_size(size, Sense::hover());
-            ui.painter().rect_filled(tab, 0.0, SESSION_TAB);
+            let pill = tab.shrink2(vec2(4.0, 4.0));
+            ui.painter().rect_filled(pill, 8.0, SESSION_TAB);
             ui.painter()
-                .circle_filled(tab.left_center() + vec2(16.0, 0.0), 4.0, ONLINE);
-            let start = tab.left_center() + vec2(28.0, -galley.size().y / 2.0);
-            ui.painter().galley(start, galley, Color32::WHITE);
+                .circle_filled(tab.left_center() + vec2(20.0, 0.0), 5.0, ONLINE);
+            let start = tab.left_center() + vec2(34.0, -galley.size().y / 2.0);
+            ui.painter().galley(start, galley, white);
             let close =
-                Rect::from_center_size(tab.right_center() - vec2(20.0, 0.0), vec2(26.0, 26.0));
+                Rect::from_center_size(tab.right_center() - vec2(22.0, 0.0), vec2(26.0, 26.0));
             if bar_button(ui, close, Icon::Close, false, "中斷連線").clicked() {
                 self.stop_controller();
+            }
+
+            // Its ID, like the address of a page.
+            ui.add_space(8.0);
+            let (field, _) = ui.allocate_exact_size(vec2(206.0, height), Sense::hover());
+            let field = field.shrink2(vec2(0.0, 7.0));
+            let edge = Stroke::new(1.0, Color32::from_gray(88));
+            let fill = Color32::from_rgb(18, 19, 21);
+            ui.painter()
+                .rect(field, 6.0, fill, edge, egui::StrokeKind::Inside);
+            ui.painter().text(
+                field.left_center() + vec2(12.0, 0.0),
+                egui::Align2::LEFT_CENTER,
+                group_id(&self.controller_target),
+                egui::FontId::proportional(15.0),
+                white,
+            );
+            let copy =
+                Rect::from_center_size(field.right_center() - vec2(17.0, 0.0), vec2(26.0, 24.0));
+            if bar_button(ui, copy, Icon::Copy, false, "複製 ID").clicked() {
+                ui.ctx().copy_text(self.controller_target.clone());
+            }
+
+            // For how long.
+            if let Some(start) = self.controller_started_at {
+                ui.add_space(16.0);
+                let (clock, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                let stroke = Stroke::new(1.5, Color32::from_gray(190));
+                let center = clock.center();
+                ui.painter().circle_stroke(center, 7.0, stroke);
+                for hand in [vec2(0.0, -4.5), vec2(3.5, 0.0)] {
+                    ui.painter().line_segment([center, center + hand], stroke);
+                }
+                ui.add_space(7.0);
+                let text = format!("已連線 {}", clock_time(start.elapsed().as_secs()));
+                ui.label(RichText::new(text).size(14.0).color(Color32::from_gray(215)));
+                ui.ctx().request_repaint_after(Duration::from_secs(1));
             }
             if !self.controller_allow_control {
                 ui.add_space(12.0);
@@ -1268,25 +1465,54 @@ impl RemoteDeskApp {
                 if bar_icon(ui, Icon::Computer, false, "電腦配備").clicked() {
                     self.show_specs(&self.controller_target.clone());
                 }
+                let bare = self.bare_keys;
+                let hint = if bare {
+                    "鍵盤直接傳到對方，用對方的輸入法\n按一下改用這台電腦的輸入法"
+                } else {
+                    "使用這台電腦的輸入法\n按一下改成鍵盤直接傳到對方"
+                };
+                if self.controller_allow_control
+                    && bar_icon(ui, Icon::Keyboard, bare, hint).clicked()
+                {
+                    self.use_bare_keys(!bare);
+                }
             });
         });
+    }
+
+    /// What is being composed, as the other computer gets it only when it is
+    /// finished.
+    fn draw_composing(&self, ui: &Ui, spot: Pos2) {
+        if self.composing.is_empty() {
+            return;
+        }
+        let white = Color32::WHITE;
+        let font = egui::FontId::proportional(20.0);
+        let galley = ui
+            .painter()
+            .layout_no_wrap(self.composing.clone(), font, white);
+        let size = galley.size() + vec2(20.0, 12.0);
+        let rect = Rect::from_min_size(spot - vec2(0.0, size.y + 4.0), size);
+        ui.painter()
+            .rect_filled(rect, 6.0, Color32::from_black_alpha(215));
+        ui.painter().galley(rect.min + vec2(10.0, 6.0), galley, white);
     }
 
     /// In fullscreen the picture has all of the space. The bar comes when the
     /// pointer touches the upper edge, and at first to show that it is there.
     fn draw_floating_bar(&mut self, ctx: &egui::Context) {
         let screen = ctx.content_rect();
-        let width = 620.0f32.min(screen.width());
+        let width = 820.0f32.min(screen.width());
         let place = Rect::from_min_size(
             pos2(screen.center().x - width / 2.0, screen.top()),
-            vec2(width, 36.0),
+            vec2(width, 44.0),
         );
         let new = self
             .fullscreen_since
             .is_some_and(|since| since.elapsed() < Duration::from_secs(3));
         let pointer = ctx.input(|input| input.pointer.hover_pos());
         let near = pointer.is_some_and(|pointer| {
-            let height = if self.bar_shown { 44.0 } else { 3.0 };
+            let height = if self.bar_shown { 52.0 } else { 3.0 };
             place.x_range().contains(pointer.x) && pointer.y < screen.top() + height
         });
         self.bar_shown = new || near;
@@ -1328,20 +1554,20 @@ impl RemoteDeskApp {
         }
         let (down, up) = self.traffic.rates;
         let mut lines = vec![
-            format!("接收 {}", bit_rate(down)),
-            format!("傳送 {}", bit_rate(up)),
-            format!("{}p　{fps} 張/秒", size.1),
+            format!("Download  {}", bit_rate(down)),
+            format!("Upload     {}", bit_rate(up)),
+            format!("{}p  |  {fps} FPS", size.1),
         ];
         let way = match self.controller_lan {
-            Some(true) => "區域網路",
-            _ => "跨網路",
+            Some(true) => "LAN",
+            _ => "P2P",
         };
         lines.push(match self.relay_rtt_ms {
-            Some(delay) => format!("{way}　延遲 {delay} ms"),
+            Some(delay) => format!("{way}  |  Latency {delay} ms"),
             None => way.to_owned(),
         });
         if !video {
-            lines.push("相容模式".to_owned());
+            lines.push("Compatibility mode".to_owned());
         }
         let font = egui::FontId::proportional(13.0);
         let galley =
@@ -1437,7 +1663,13 @@ impl RemoteDeskApp {
                 self.draw_remote_cursor(ui, &response, cursor, scale);
                 // An invisible, focused text widget gives Windows IME a real
                 // composition target while typing remains on the desktop.
-                let ime_rect = Rect::from_min_size(rect.min, vec2(1.0, 1.0));
+                // The choices of the input method appear below it, so near where
+                // the text most likely goes.
+                let visible = rect.intersect(ui.clip_rect()).shrink(60.0);
+                let spot = self.typing_spot.unwrap_or(visible.center_bottom());
+                let spot = spot.clamp(visible.min, visible.max.max(visible.min));
+                let ime_rect = Rect::from_min_size(spot, vec2(1.0, 20.0));
+                self.draw_composing(ui, spot);
                 // It keeps the focus for as long as the keyboard belongs to the
                 // remote desktop; Enter, Tab, Esc and arrows must not move it.
                 let id = egui::Id::unique("remote-ime-input");
@@ -1460,6 +1692,10 @@ impl RemoteDeskApp {
                         .frame(Frame::NONE)
                         .text_color(egui::Color32::TRANSPARENT),
                 );
+                if self.bare_keys {
+                    // Nothing is composed here.
+                    ui.output_mut(|output| output.ime = None);
+                }
             });
     }
 
@@ -1824,10 +2060,12 @@ fn centered<'a>(label: RichText) -> Button<'a> {
 #[derive(Clone, Copy)]
 enum Icon {
     Close,
+    Copy,
     Fullscreen,
     ActualSize,
     Traffic,
     Computer,
+    Keyboard,
 }
 
 /// A button of the session bar, in the next place.
@@ -1858,6 +2096,17 @@ fn bar_button(ui: &mut Ui, rect: Rect, icon: Icon, on: bool, hint: &str) -> egui
                 painter.line_segment(points, stroke);
             }
         }
+        Icon::Copy => {
+            let back = if response.hovered() {
+                Color32::from_gray(75)
+            } else {
+                Color32::from_rgb(18, 19, 21)
+            };
+            for offset in [vec2(2.0, -2.0), vec2(-2.0, 2.0)] {
+                let sheet = Rect::from_center_size(center + offset, vec2(9.0, 11.0));
+                painter.rect(sheet, 2.0, back, stroke, egui::StrokeKind::Middle);
+            }
+        }
         Icon::Fullscreen => {
             for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
                 let corner = center + vec2(8.0 * x, 6.0 * y);
@@ -1876,6 +2125,14 @@ fn bar_button(ui: &mut Ui, rect: Rect, icon: Icon, on: bool, hint: &str) -> egui
                 painter.line_segment([foot, foot - vec2(0.0, height)], stroke);
             }
         }
+        Icon::Keyboard => {
+            let board = Rect::from_center_size(center, vec2(20.0, 13.0));
+            painter.rect_stroke(board, 2.0, stroke, egui::StrokeKind::Middle);
+            for (x, y) in [(-6.0, -2.5), (-2.0, -2.5), (2.0, -2.5), (6.0, -2.5)] {
+                painter.circle_filled(center + vec2(x, y), 1.1, color);
+            }
+            painter.hline(center.x - 5.0..=center.x + 5.0, center.y + 2.5, stroke);
+        }
         Icon::Computer => {
             let screen = Rect::from_center_size(center - vec2(0.0, 2.0), vec2(17.0, 11.0));
             painter.rect_stroke(screen, 1.5, stroke, egui::StrokeKind::Middle);
@@ -1886,6 +2143,16 @@ fn bar_button(ui: &mut Ui, rect: Rect, icon: Icon, on: bool, hint: &str) -> egui
     response
         .on_hover_cursor(egui::CursorIcon::PointingHand)
         .on_hover_text(hint)
+}
+
+/// Like a stopwatch.
+fn clock_time(seconds: u64) -> String {
+    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes:02}:{seconds:02}")
+    }
 }
 
 fn bit_rate(bits: f64) -> String {
@@ -1927,11 +2194,28 @@ fn dot(ui: &mut Ui, color: Color32) {
 }
 
 fn logo(ui: &mut Ui, size: f32) {
+    let picture = include_bytes!("../assets/open-mydesk-icon.png");
+    let texture = embedded(ui, "open-mydesk-brand", picture);
     let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
-    let id = egui::Id::unique("open-mydesk-brand-texture");
+    show_embedded(ui, &texture, rect);
+}
+
+/// The name in its own letters.
+fn wordmark(ui: &mut Ui, width: f32) {
+    let picture = include_bytes!("../assets/open-mydesk-wordmark.png");
+    let texture = embedded(ui, "open-mydesk-wordmark", picture);
+    let shape = texture.size_vec2();
+    let size = vec2(width, width * shape.y / shape.x);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, "Open-MyDesk"));
+    show_embedded(ui, &texture, rect);
+}
+
+fn embedded(ui: &Ui, name: &'static str, picture: &[u8]) -> egui::TextureHandle {
+    let id = egui::Id::unique(name);
     let cached: Option<egui::TextureHandle> = ui.ctx().data_mut(|data| data.get_temp(id));
-    let texture = cached.unwrap_or_else(|| {
-        let image = image::load_from_memory(include_bytes!("../assets/open-mydesk-icon.png"))
+    cached.unwrap_or_else(|| {
+        let image = image::load_from_memory(picture)
             .expect("embedded brand image")
             .into_rgba8();
         let size = [image.width() as usize, image.height() as usize];
@@ -1939,11 +2223,14 @@ fn logo(ui: &mut Ui, size: f32) {
         // The picture is far larger than it is shown.
         let options =
             egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
-        let texture = ui.ctx().load_texture("open-mydesk-brand", image, options);
+        let texture = ui.ctx().load_texture(name, image, options);
         ui.ctx()
             .data_mut(|data| data.insert_temp(id, texture.clone()));
         texture
-    });
+    })
+}
+
+fn show_embedded(ui: &Ui, texture: &egui::TextureHandle, rect: Rect) {
     ui.painter().image(
         texture.id(),
         rect,
@@ -2072,6 +2359,8 @@ mod tests {
         assert_eq!(text(125), "2 分 5 秒");
         assert_eq!(text(7384), "2 小時 3 分");
         assert_eq!(duration(None), "");
+        assert_eq!(clock_time(65), "01:05");
+        assert_eq!(clock_time(3725), "1:02:05");
     }
 
     #[test]

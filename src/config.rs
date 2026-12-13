@@ -23,6 +23,8 @@ pub struct AppConfig {
     pub video_fps: u32,
     /// Closing the window leaves this computer reachable.
     pub run_in_background: bool,
+    /// Tells the local network the name and ID of this computer.
+    pub discoverable: bool,
     /// Whether Windows was asked for permission to take over Remote Desktop.
     pub take_over_asked: bool,
 }
@@ -40,6 +42,7 @@ impl Default for AppConfig {
             video_height: 1080,
             video_fps: 60,
             run_in_background: true,
+            discoverable: true,
             take_over_asked: false,
         }
     }
