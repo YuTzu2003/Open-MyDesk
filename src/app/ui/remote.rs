@@ -16,7 +16,7 @@ pub(crate) enum Icon {
     LockNow,
 }
 
-impl RemoteDeskApp {
+impl OpenMyDeskApp {
     pub(crate) fn draw_session(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         self.session_bar = None;
         if !self.fullscreen {
@@ -210,7 +210,8 @@ impl RemoteDeskApp {
                             &remotedesk::protocol::SecurePayload::SetLockOnDisconnect(next),
                         );
                     }
-                    if bar_icon(ui, Icon::LockNow, false, "立即鎖定對方電腦螢幕").clicked() {
+                    if bar_icon(ui, Icon::LockNow, false, "立即鎖定對方電腦螢幕").clicked()
+                    {
                         self.send_controller_payload(
                             &remotedesk::protocol::SecurePayload::LockScreen,
                         );

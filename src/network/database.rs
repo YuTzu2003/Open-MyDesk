@@ -63,7 +63,7 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_connection_history_host_requested
                 ON connection_history(host_device_id, requested_at_utc DESC);",
             )
-            .context("create RemoteDesk SQLite tables")?;
+            .context("create Open-MyDesk SQLite tables")?;
 
         Ok(Self { connection })
     }

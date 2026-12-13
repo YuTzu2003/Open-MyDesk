@@ -158,7 +158,7 @@ where
     let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();
     let (event_tx, event_rx) = std_mpsc::channel();
     thread::Builder::new()
-        .name("remotedesk-network".to_owned())
+        .name("open-mydesk-network".to_owned())
         .spawn(move || {
             let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -177,7 +177,7 @@ where
             }
             let _ = event_tx.send(NetEvent::Stopped);
         })
-        .expect("could not start RemoteDesk network thread");
+        .expect("could not start Open-MyDesk network thread");
     ClientHandle {
         outbound: outbound_tx,
         events: event_rx,

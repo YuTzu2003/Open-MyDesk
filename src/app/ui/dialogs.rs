@@ -1,7 +1,29 @@
 //! Windows that ask or tell something before anything else goes on.
 use super::*;
 
-impl RemoteDeskApp {
+impl OpenMyDeskApp {
+    pub(crate) fn draw_host_verification_code(&mut self, ctx: &egui::Context) {
+        let Some(code) = self
+            .host_pake
+            .as_ref()
+            .and_then(|pake| pake.verification_code.as_ref())
+        else {
+            return;
+        };
+        egui::Window::new("連線驗證碼")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_min_width(340.0);
+                ui.label("請將以下一次性驗證碼提供給控制端：");
+                ui.add_space(12.0);
+                ui.label(RichText::new(code).size(32.0).strong().color(ACCENT_TEXT));
+                ui.add_space(12.0);
+                ui.label("對方輸入正確後才會建立連線。驗證碼將在驗證結束後失效。");
+            });
+    }
+
     pub(crate) fn draw_incoming_offer(&mut self, ctx: &egui::Context) {
         let Some(offer) = self.incoming_offer.clone() else {
             return;
@@ -106,7 +128,13 @@ impl RemoteDeskApp {
         let (password, confirm) = self.controller_options.unwrap_or((true, true));
         // Once they agreed, or the password is being checked, nothing is left to do.
         let asking = !idle && !self.controller_unattended && self.controller_ready.is_none();
-        let password_field = password && (idle || asking);
+        let code_field = self.controller_ready.as_ref().is_some_and(|ready| {
+            matches!(
+                ready.secret_kind,
+                remotedesk::protocol::SecretKind::OneTimeCode
+            )
+        });
+        let password_field = code_field || (password && (idle || asking));
         let target = &self.controller_target;
         let name = self.computer_name(target).or_else(|| {
             let mut around = self.computers.found.iter();
@@ -140,7 +168,9 @@ impl RemoteDeskApp {
                         });
                     });
                 }
-                if !password {
+                if code_field {
+                    ui.label("請輸入被控端顯示的一次性驗證碼：");
+                } else if !password {
                     let text = "對方沒有設定密碼，只能由對方在那台電腦上確認。";
                     ui.label(RichText::new(text).color(DANGER));
                 } else if password_field {
@@ -152,16 +182,21 @@ impl RemoteDeskApp {
                 }
                 if password_field {
                     let secret = ui.add(
-                        input(&mut self.controller_secret, "密碼")
-                            .password(true)
-                            .desired_width(ui.available_width()),
+                        input(
+                            &mut self.controller_secret,
+                            if code_field { "驗證碼" } else { "密碼" },
+                        )
+                        .password(true)
+                        .desired_width(ui.available_width()),
                     );
                     submit = secret.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     if !submit && ui.memory(|m| m.focused().is_none()) {
                         secret.request_focus();
                     }
                     english_only(ui, &secret);
-                    ui.checkbox(&mut self.remember_password, "記住密碼，下次直接連線");
+                    if !code_field {
+                        ui.checkbox(&mut self.remember_password, "記住密碼，下次直接連線");
+                    }
                 }
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {

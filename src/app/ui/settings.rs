@@ -1,13 +1,13 @@
 //! The settings.
 use super::*;
 
-impl RemoteDeskApp {
+impl OpenMyDeskApp {
     pub(crate) fn draw_settings(&mut self, ui: &mut Ui) {
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = GAP;
-            ui.vertical(|ui| {
-                ui.set_width(168.0);
-                ui.spacing_mut().item_spacing.y = 4.0;
+        ui.vertical(|ui| {
+            ui.label(RichText::new("設定").size(26.0).strong().color(TEXT));
+            ui.add_space(16.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 12.0;
                 for (tab, label) in [
                     (SettingsTab::General, "一般"),
                     (SettingsTab::Connection, "連線"),
@@ -19,6 +19,7 @@ impl RemoteDeskApp {
                     }
                 }
             });
+            ui.add_space(12.0);
             card().show(ui, |ui| {
                 ui.vertical(|ui| {
                     ui.set_width(ui.available_width());
@@ -263,9 +264,10 @@ impl RemoteDeskApp {
         row(ui, "系統音訊", |ui| {
             let text = "連線時傳送這台電腦的系統聲音";
             if ui.checkbox(&mut self.config.share_audio, text).changed() {
-                self.host_media
-                    .share_audio
-                    .store(self.config.share_audio, std::sync::atomic::Ordering::Relaxed);
+                self.host_media.share_audio.store(
+                    self.config.share_audio,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 self.save_config();
             }
         });
@@ -286,14 +288,14 @@ pub(crate) fn settings_title(ui: &mut Ui, title: &str) {
 }
 
 pub(crate) fn settings_tab(ui: &mut Ui, label: &str, selected: bool) -> bool {
-    let (rect, response) = ui.allocate_exact_size(vec2(168.0, 40.0), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(vec2(80.0, 40.0), Sense::click());
     describe_tab(&response, label, selected);
     if selected || response.hovered() {
         let fill = if selected { RAISED } else { SURFACE };
         ui.painter().rect_filled(rect, 6.0, fill);
     }
     if selected {
-        let marker = Rect::from_min_size(rect.min + vec2(0.0, 10.0), vec2(3.0, 20.0));
+        let marker = Rect::from_min_size(rect.left_bottom() + vec2(22.0, -3.0), vec2(36.0, 3.0));
         ui.painter().rect_filled(marker, 2.0, ACCENT_TEXT);
     }
     ui.painter().text(

@@ -26,7 +26,7 @@ use remotedesk::{
 
 use widgets::*;
 
-use super::{BOLD, Page, RemoteDeskApp, media::lock, video_settings};
+use super::{BOLD, Page, OpenMyDeskApp, media::lock, video_settings};
 
 const BACKGROUND: Color32 = Color32::from_rgb(255, 255, 255);
 const BAR: Color32 = Color32::from_rgb(248, 249, 246);
@@ -70,10 +70,11 @@ pub enum SettingsTab {
     Display,
 }
 
-impl RemoteDeskApp {
+impl OpenMyDeskApp {
     pub fn draw(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.draw_incoming_offer(&ctx);
+        self.draw_host_verification_code(&ctx);
 
         let in_session = self.controller_started_at.is_some();
         // The fullscreen toggle lives in the session bar, so leave fullscreen

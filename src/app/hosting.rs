@@ -1,7 +1,7 @@
 //! Letting others control this computer.
 use super::*;
 
-impl RemoteDeskApp {
+impl OpenMyDeskApp {
     pub(crate) fn start_host(&mut self) {
         if self.host_client.is_some() {
             return;
@@ -346,9 +346,14 @@ impl RemoteDeskApp {
             self.reject_offer(&offer.session_id, "被控端無法初始化滑鼠與鍵盤控制");
             return;
         }
-        let (secret, secret_kind) = if !offer.unattended {
-            let secret = confirmed_secret(&offer.session_id);
-            (secret, SecretKind::Confirmed)
+        let (secret, secret_kind) = if !offer.unattended && self.config.protected_password.is_none()
+        {
+            (
+                Uuid::new_v4().simple().to_string()[..12].to_uppercase(),
+                SecretKind::OneTimeCode,
+            )
+        } else if !offer.unattended {
+            (confirmed_secret(&offer.session_id), SecretKind::Confirmed)
         } else {
             match self.config.password() {
                 Ok(Some(secret)) if !secret.is_empty() => (secret, SecretKind::Password),
@@ -374,6 +379,7 @@ impl RemoteDeskApp {
             session_id: offer.session_id.clone(),
             allow_control,
             state,
+            verification_code: (matches!(secret_kind, SecretKind::OneTimeCode)).then_some(secret),
         });
         self.history
             .note(|history| history.method(&offer.session_id, offer.unattended));
@@ -405,7 +411,7 @@ impl RemoteDeskApp {
         } else {
             "驗證中（僅觀看）".to_owned()
         };
-        self.host_auth_deadline = Some(Instant::now() + Duration::from_secs(45));
+        self.host_auth_deadline = Some(Instant::now() + Duration::from_secs(120));
         self.incoming_offer = None;
     }
 

@@ -83,7 +83,7 @@ where
     let outbound = client.outbound.clone();
     let for_handler = client.outbound;
     thread::Builder::new()
-        .name("remotedesk-media".to_owned())
+        .name("open-mydesk-media".to_owned())
         .spawn(move || {
             let mut handler = create(for_handler);
             for event in client.events {
@@ -100,7 +100,7 @@ where
                 }
             }
         })
-        .expect("could not start RemoteDesk media thread");
+        .expect("could not start Open-MyDesk media thread");
     AppClient { outbound, events }
 }
 
@@ -240,7 +240,7 @@ impl HostMedia {
     pub fn start_audio(self: &Arc<Self>) {
         let this = self.clone();
         let _ = thread::Builder::new()
-            .name("remotedesk-audio-guard".to_owned())
+            .name("open-mydesk-audio-guard".to_owned())
             .spawn(move || {
                 let mut capture: Option<AudioCapture> = None;
                 while !this.shutdown.load(Ordering::Relaxed) {
@@ -279,14 +279,14 @@ impl HostMedia {
     pub fn start_capture(self: &Arc<Self>) {
         let this = self.clone();
         let _ = thread::Builder::new()
-            .name("remotedesk-screen-guard".to_owned())
+            .name("open-mydesk-screen-guard".to_owned())
             .spawn(move || {
                 let start = || {
                     let worker = this.clone();
                     let turn = this.capture_turn.fetch_add(1, Ordering::Relaxed) + 1;
                     *lock(&this.capture_beat) = Instant::now();
                     thread::Builder::new()
-                        .name("remotedesk-screen-capture".to_owned())
+                        .name("open-mydesk-screen-capture".to_owned())
                         .spawn(move || worker.capture_loop(turn))
                 };
                 let mut worker = start();

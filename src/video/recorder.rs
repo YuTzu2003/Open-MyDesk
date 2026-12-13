@@ -89,8 +89,8 @@ mod imp {
                 MFStartup(MF_VERSION, MFSTARTUP_LITE).context("Media Foundation 無法啟動")?;
 
                 let url = HSTRING::from(path.as_os_str());
-                let writer = MFCreateSinkWriterFromURL(&url, None, None)
-                    .context("無法建立 MP4 錄影檔")?;
+                let writer =
+                    MFCreateSinkWriterFromURL(&url, None, None).context("無法建立 MP4 錄影檔")?;
 
                 let out_type = MFCreateMediaType()?;
                 out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;

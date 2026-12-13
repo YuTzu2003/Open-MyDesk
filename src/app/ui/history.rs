@@ -1,7 +1,7 @@
 //! Who connected to this computer, and where it connected to.
 use super::*;
 
-impl RemoteDeskApp {
+impl OpenMyDeskApp {
     pub(crate) fn draw_history(&mut self, ui: &mut Ui) {
         ui.add_space(8.0);
         let mut clear = false;

@@ -190,6 +190,7 @@ struct HostPake {
     session_id: String,
     allow_control: bool,
     state: Spake2<Ed25519Group>,
+    verification_code: Option<String>,
 }
 
 struct ControllerReady {
@@ -248,7 +249,7 @@ struct HostSession {
 const REMOTE_DESKTOP_REASON: &str = "對方電腦正由 Windows 遠端桌面使用，連線已中斷";
 const REPLACED_REASON: &str = "已由另一個連線接手操控，這個連線已中斷";
 
-struct RemoteDeskApp {
+struct OpenMyDeskApp {
     ctx: egui::Context,
     computers: ComputersUi,
     history: HistoryUi,
@@ -368,7 +369,7 @@ struct RemoteDeskApp {
     server_result: Option<Result<String, String>>,
 }
 
-impl RemoteDeskApp {
+impl OpenMyDeskApp {
     fn in_session(&self) -> bool {
         self.controller_client.is_some()
             || self.host_session.is_some()
@@ -701,7 +702,7 @@ impl RemoteDeskApp {
     }
 }
 
-impl eframe::App for RemoteDeskApp {
+impl eframe::App for OpenMyDeskApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         ui::clear_color()
     }
@@ -767,7 +768,7 @@ impl eframe::App for RemoteDeskApp {
     }
 }
 
-impl Drop for RemoteDeskApp {
+impl Drop for OpenMyDeskApp {
     fn drop(&mut self) {
         let computers = &mut self.computers;
         for client in [computers.monitor.take(), computers.lan_probe.take()]
@@ -858,7 +859,7 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             ui::configure_theme(&cc.egui_ctx);
             configure_fonts(&cc.egui_ctx);
-            let mut app = RemoteDeskApp::load(cc.egui_ctx.clone());
+            let mut app = OpenMyDeskApp::load(cc.egui_ctx.clone());
             app.share.use_system_clipboard();
             app.starts_at_login = session::starts_at_login();
             let (asked, ctx) = (app.asked.clone(), cc.egui_ctx.clone());

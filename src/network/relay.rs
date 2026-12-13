@@ -100,7 +100,7 @@ pub async fn run_server(
         .route("/ws", any(websocket))
         .with_state(state);
 
-    tracing::info!(%listen, "RemoteDesk relay starting");
+    tracing::info!(%listen, "Open-MyDesk relay starting");
     if let Some((cert, key)) = tls {
         let tls_config = axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert, &key)
             .await

@@ -1,7 +1,7 @@
 //! Controlling another computer.
 use super::*;
 
-impl RemoteDeskApp {
+impl OpenMyDeskApp {
     /// Connects to `controller_target`. Without a remembered password this asks
     /// the other side to confirm, while the password can be typed instead.
     pub(crate) fn connect(&mut self) {
@@ -20,6 +20,22 @@ impl RemoteDeskApp {
     /// other side to confirm once more.
     pub(crate) fn submit_secret(&mut self) {
         let typed = std::mem::take(&mut self.controller_secret);
+        if self.controller_ready.as_ref().is_some_and(|ready| {
+            matches!(
+                ready.secret_kind,
+                remotedesk::protocol::SecretKind::OneTimeCode
+            )
+        }) {
+            if !typed.trim().is_empty() {
+                if self.controller_lan == Some(true) || self.direct_peer.is_some() {
+                    self.authenticate_controller(&typed.trim().to_uppercase());
+                } else {
+                    self.controller_secret = typed;
+                    self.controller_status = "正在建立連線，請稍後再送出驗證碼".to_owned();
+                }
+            }
+            return;
+        }
         if typed.is_empty() && self.controller_client.is_some() {
             return;
         }
@@ -374,8 +390,7 @@ impl RemoteDeskApp {
                 self.fail_controller(Outcome::Failed, reason);
             }
             SecretKind::OneTimeCode => {
-                let reason = "連線失敗：對方的程式版本較舊，請先更新那台電腦".to_owned();
-                self.fail_controller(Outcome::Failed, reason);
+                self.controller_status = "請輸入被控端顯示的驗證碼".to_owned();
             }
         }
     }

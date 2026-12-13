@@ -121,7 +121,7 @@ impl AudioCapture {
         let stop_flag = stop.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
         let thread = thread::Builder::new()
-            .name("remotedesk-audio-capture".to_owned())
+            .name("open-mydesk-audio-capture".to_owned())
             .spawn(move || {
                 let setup = (|| -> Result<(IAudioClient, IAudioCaptureClient, MixFormat)> {
                     let (client, fmt) = default_audio_client(true)?;
@@ -243,11 +243,12 @@ impl AudioPlayer {
         let stop_flag = stop.clone();
         let queue_ref = queue.clone();
         let thread = thread::Builder::new()
-            .name("remotedesk-audio-play".to_owned())
+            .name("open-mydesk-audio-play".to_owned())
             .spawn(move || {
                 let setup = (|| -> Result<(IAudioClient, IAudioRenderClient, MixFormat, u32)> {
                     let (client, fmt) = default_audio_client(false)?;
-                    let buffer_frames = unsafe { client.GetBufferSize() }.context("GetBufferSize")?;
+                    let buffer_frames =
+                        unsafe { client.GetBufferSize() }.context("GetBufferSize")?;
                     let render: IAudioRenderClient =
                         unsafe { client.GetService() }.context("IAudioRenderClient")?;
                     unsafe { client.Start() }.context("IAudioClient::Start")?;

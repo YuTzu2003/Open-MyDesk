@@ -1,7 +1,7 @@
 //! The start page: this computer, the known ones, and those around.
 use super::*;
 
-impl RemoteDeskApp {
+impl OpenMyDeskApp {
     pub(crate) fn draw_address_bar(&mut self, ui: &mut Ui) {
         bar(Panel::top("address"), SURFACE, 14).show(ui, |ui| {
             let idle = self.controller_client.is_none();

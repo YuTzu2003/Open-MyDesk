@@ -1,7 +1,7 @@
 //! Which computers are known, around and reachable, and which server is used.
 use super::*;
 
-impl RemoteDeskApp {
+impl OpenMyDeskApp {
     /// Asks in both ways which of the saved computers are there.
     pub(crate) fn refresh_computer_status(&mut self) {
         for lan in [true, false] {

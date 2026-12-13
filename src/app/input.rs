@@ -1,7 +1,7 @@
 //! The keyboard and mouse of a session, on the way to the other computer.
 use super::*;
 
-impl RemoteDeskApp {
+impl OpenMyDeskApp {
     pub(crate) fn forward_controller_input(&mut self, ctx: &egui::Context) {
         let Some(session_id) = self.controller_session_id.clone() else {
             return;

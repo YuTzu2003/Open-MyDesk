@@ -3,7 +3,7 @@ use egui::{Event, ImeEvent, Key, Modifiers, MouseWheelUnit, PointerButton, vec2}
 use remotedesk::protocol::split_relay_frame;
 
 struct Viewer {
-    app: RemoteDeskApp,
+    app: OpenMyDeskApp,
     ctx: egui::Context,
     host: SecureChannel,
     sent: tokio::sync::mpsc::UnboundedReceiver<Outbound>,
@@ -17,7 +17,7 @@ impl Viewer {
         // SAFETY: the only test that changes the environment or loads settings.
         unsafe { std::env::set_var("REMOTEDESK_DATA", data) };
         let ctx = egui::Context::default();
-        let mut app = RemoteDeskApp::load(ctx.clone());
+        let mut app = OpenMyDeskApp::load(ctx.clone());
         // Tests run at once and must not share a list of computers.
         app.computers.store = PeerStore::open(std::path::Path::new(":memory:")).ok();
         let nothing = std::path::Path::new("");
@@ -351,7 +351,7 @@ fn a_saved_computer_can_be_renamed_where_it_is_shown() {
 fn a_typed_id_is_kept_without_losing_its_name() {
     let mut viewer = Viewer::new();
     let app = &mut viewer.app;
-    let names = |app: &RemoteDeskApp| {
+    let names = |app: &OpenMyDeskApp| {
         let store = app.computers.store.as_ref().unwrap();
         let computers = store.computers().unwrap().into_iter();
         computers.map(|c| c.name).collect::<Vec<_>>()
@@ -612,7 +612,7 @@ fn a_server_address_is_tried_before_it_is_used() {
     let address = std::env::var("REMOTEDESK_TEST_SIGNAL").unwrap();
     let mut viewer = Viewer::new();
     viewer.app.stop_controller();
-    let wait = |viewer: &mut Viewer, done: &dyn Fn(&RemoteDeskApp) -> bool| {
+    let wait = |viewer: &mut Viewer, done: &dyn Fn(&OpenMyDeskApp) -> bool| {
         let start = Instant::now();
         while !done(&viewer.app) {
             assert!(
@@ -631,7 +631,7 @@ fn a_server_address_is_tried_before_it_is_used() {
             thread::sleep(Duration::from_millis(10));
         }
     };
-    let tried = |app: &RemoteDeskApp| app.server_result.is_some();
+    let tried = |app: &OpenMyDeskApp| app.server_result.is_some();
     for wrong in ["", &format!("{}/wrong-key", client::server_scope(&address))] {
         viewer.app.server_input = wrong.to_owned();
         viewer.app.check_server();
@@ -869,23 +869,9 @@ fn controller_can_toggle_lock_on_disconnect_when_allowed() {
     viewer
         .app
         .handle_host_payload("s1", Some(SecurePayload::SetLockOnDisconnect(true)));
-    assert!(
-        viewer
-            .app
-            .host_session
-            .as_ref()
-            .unwrap()
-            .lock_on_disconnect
-    );
+    assert!(viewer.app.host_session.as_ref().unwrap().lock_on_disconnect);
     viewer
         .app
         .handle_host_payload("s1", Some(SecurePayload::SetLockOnDisconnect(false)));
-    assert!(
-        !viewer
-            .app
-            .host_session
-            .as_ref()
-            .unwrap()
-            .lock_on_disconnect
-    );
+    assert!(!viewer.app.host_session.as_ref().unwrap().lock_on_disconnect);
 }
