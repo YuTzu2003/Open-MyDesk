@@ -85,6 +85,9 @@ pub enum ServerMessage {
         /// Where the controller is, if this is known already.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         address: Option<std::net::IpAddr>,
+        /// The ID that was asked for, if the host answers to several.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<String>,
     },
     SessionWaiting {
         session_id: String,
@@ -171,7 +174,17 @@ pub enum SecurePayload {
 #[serde(rename_all = "snake_case")]
 pub enum SecretKind {
     Password,
+    /// Someone at the host agreed, which is all it takes.
+    Confirmed,
+    /// Earlier versions: a code that was read out to the controller.
     OneTimeCode,
+}
+
+/// Stands in for the password once someone at the host agreed. Both sides know
+/// it without anything to type. Like the certificate of the direct connection
+/// it is only as trustworthy as the way on which the session was arranged.
+pub fn confirmed_secret(session_id: &str) -> String {
+    format!("open-mydesk confirmed {session_id}")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

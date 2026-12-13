@@ -1,9 +1,12 @@
 use std::{sync::mpsc as std_mpsc, thread, time::Duration};
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
-use tokio_tungstenite::{connect_async_with_config, tungstenite::Message};
+use tokio_tungstenite::{
+    connect_async_with_config,
+    tungstenite::{Error, Message},
+};
 
 use crate::protocol::{ClientMessage, PROTOCOL_VERSION, ServerMessage};
 
@@ -14,6 +17,12 @@ pub enum NetEvent {
     Binary(Vec<u8>),
     DirectConnected(std::net::SocketAddr),
     DirectRtt(u64),
+    /// Whether the other computer was found in the local network.
+    Found {
+        lan: bool,
+    },
+    /// The other computer cannot be reached in any way.
+    Unreachable(String),
     Stopped,
 }
 
@@ -55,38 +64,97 @@ pub fn spawn_host(
     spawn_client(server_url, ClientRole::Host { device_id, token })
 }
 
+/// Looks for the other computer in the local network, unless it is known not to
+/// be there, and otherwise on the server, if there is one.
 pub fn spawn_controller(
-    server_url: String,
+    nearby: bool,
+    server_url: Option<String>,
     target_device_id: String,
     controller_name: String,
     unattended: bool,
 ) -> ClientHandle {
-    spawn_client(
-        server_url,
-        ClientRole::Controller {
-            target_device_id,
-            controller_name,
-            unattended,
-        },
-    )
+    let role = ClientRole::Controller {
+        target_device_id: target_device_id.clone(),
+        controller_name,
+        unattended,
+    };
+    spawn_network(async move |mut outbound, events| {
+        let status = |text: &str| events.send(NetEvent::Status(text.to_owned()));
+        let _ = status("正在區域網路尋找…");
+        let finding = find(nearby, &target_device_id, server_url, &status);
+        let (route, socket) = tokio::select! {
+            found = finding => match found {
+                Ok(found) => found,
+                Err(error) => {
+                    let _ = events.send(NetEvent::Unreachable(format!("連線失敗：{error:#}")));
+                    return Ok(());
+                }
+            },
+            () = stopped(&mut outbound) => return Ok(()),
+        };
+        let lan = matches!(route, Route::Lan);
+        let _ = events.send(NetEvent::Found { lan });
+        client_loop(route, Some(socket), role, outbound, events.clone()).await
+    })
 }
 
-pub fn spawn_lan_controller(
-    target_device_id: String,
-    controller_name: String,
-    unattended: bool,
-) -> ClientHandle {
-    spawn_client(
-        "lan://discover".to_owned(),
-        ClientRole::Controller {
-            target_device_id,
-            controller_name,
-            unattended,
-        },
-    )
+enum Route {
+    Lan,
+    Server(String),
+}
+
+async fn find<T>(
+    nearby: bool,
+    target: &str,
+    server_url: Option<String>,
+    status: &impl Fn(&str) -> T,
+) -> Result<(Route, ServerSocket)> {
+    // Meanwhile, as most of the time goes into waiting.
+    let server = server_url.map(|server| {
+        tokio::spawn(async move {
+            let url = websocket_url(&server_address(&server)?);
+            let socket = open_socket(&url).await?;
+            Ok::<_, anyhow::Error>((Route::Server(url), socket))
+        })
+    });
+    if nearby
+        && let Ok(address) = crate::lan::discover(target).await
+        && let Ok(socket) = open_socket(&format!("ws://{address}/ws")).await
+    {
+        return Ok((Route::Lan, socket));
+    }
+    let Some(server) = server else {
+        anyhow::bail!(
+            "區域網路找不到這台電腦。要連到其他網路，請先到「設定 → 連線」填入伺服器網址"
+        );
+    };
+    status("正在透過伺服器尋找…");
+    match server.await? {
+        Ok(found) => Ok(found),
+        Err(error) => Err(anyhow!(
+            "區域網路找不到這台電腦，伺服器也連不上（{error:#}）"
+        )),
+    }
+}
+
+async fn stopped(outbound: &mut mpsc::UnboundedReceiver<Outbound>) {
+    while !matches!(outbound.recv().await, Some(Outbound::Stop) | None) {}
 }
 
 fn spawn_client(server_url: String, role: ClientRole) -> ClientHandle {
+    spawn_network(async move |outbound, events| {
+        let url = websocket_url(&server_address(&server_url)?);
+        client_loop(Route::Server(url), None, role, outbound, events).await
+    })
+}
+
+/// Runs `work` on a thread of its own, between the two ends of a client.
+fn spawn_network<W>(work: W) -> ClientHandle
+where
+    W: AsyncFnOnce(mpsc::UnboundedReceiver<Outbound>, std_mpsc::Sender<NetEvent>) -> Result<()>
+        + Send
+        + 'static,
+{
     let (outbound_tx, outbound_rx) = mpsc::unbounded_channel();
     let (event_tx, event_rx) = std_mpsc::channel();
     thread::Builder::new()
@@ -98,16 +166,7 @@ fn spawn_client(server_url: String, role: ClientRole) -> ClientHandle {
                 .build();
             match runtime {
                 Ok(runtime) => {
-                    let result = runtime.block_on(client_loop(
-                        if server_url == "lan://discover" {
-                            server_url
-                        } else {
-                            websocket_url(&server_url)
-                        },
-                        role,
-                        outbound_rx,
-                        event_tx.clone(),
-                    ));
+                    let result = runtime.block_on(work(outbound_rx, event_tx.clone()));
                     if let Err(error) = result {
                         let _ = event_tx.send(NetEvent::Status(format!("網路錯誤：{error:#}")));
                     }
@@ -125,67 +184,32 @@ fn spawn_client(server_url: String, role: ClientRole) -> ClientHandle {
     }
 }
 
+/// `opened` is used first; without it, and after it, hosts connect by themselves.
 async fn client_loop(
-    url: String,
+    route: Route,
+    mut opened: Option<ServerSocket>,
     mut role: ClientRole,
     mut outbound_rx: mpsc::UnboundedReceiver<Outbound>,
     event_tx: std_mpsc::Sender<NetEvent>,
 ) -> Result<()> {
-    if url != "lan://discover" {
-        let parsed = url::Url::parse(&url)?;
-        let local_ws = parsed.scheme() == "ws"
-            && parsed.host_str().is_some_and(|host| {
-                host == "localhost"
-                    || host.parse::<std::net::IpAddr>().is_ok_and(|ip| match ip {
-                        std::net::IpAddr::V4(ip) => ip.is_loopback() || ip.is_private(),
-                        std::net::IpAddr::V6(ip) => ip.is_loopback(),
-                    })
-            });
-        anyhow::ensure!(
-            parsed.scheme() == "wss" || local_ws,
-            "公開網路的 ID 協調服務必須使用 wss:// 加密連線"
-        );
-    }
+    let lan = matches!(route, Route::Lan);
     let mut retry_seconds = 1u64;
     loop {
-        let connect_url = if url == "lan://discover" {
-            let _ = event_tx.send(NetEvent::Status("正在搜尋區網裝置…".into()));
-            let ClientRole::Controller {
-                target_device_id, ..
-            } = &role
-            else {
-                return Ok(());
-            };
-            let discovery = tokio::select! {
-                result = crate::lan::discover(target_device_id) => result,
-                command = outbound_rx.recv() => {
-                    if matches!(command, Some(Outbound::Stop) | None) { return Ok(()); }
-                    continue;
-                }
-            };
-            match discovery {
-                Ok(address) => format!("ws://{address}/ws"),
-                Err(error) => {
-                    let _ = event_tx.send(NetEvent::Status(format!("區網搜尋失敗：{error:#}")));
-                    return Ok(());
-                }
+        let connection = match (opened.take(), &route) {
+            (Some(socket), _) => Ok(socket),
+            (None, Route::Lan) => return Ok(()),
+            (None, Route::Server(url)) => {
+                // The rest of the address is a key, which is not for the screen.
+                let host = server_scope(url);
+                let _ = event_tx.send(NetEvent::Status(format!("連線至 {host}")));
+                open_socket(url).await
             }
-        } else {
-            url.clone()
         };
-        let _ = event_tx.send(NetEvent::Status(format!("連線至 {connect_url}")));
-        let connection = tokio::time::timeout(
-            Duration::from_secs(10),
-            connect_async_with_config(&connect_url, None, true),
-        )
-        .await
-        .map_err(anyhow::Error::from)
-        .and_then(|result| result.map_err(anyhow::Error::from));
-        let (socket, _) = match connection {
+        let socket = match connection {
             Ok(result) => result,
             Err(error) => {
                 let _ = event_tx.send(NetEvent::Status(format!(
-                    "ID 協調服務不可達，{retry_seconds} 秒後重試：{error:?}"
+                    "伺服器連線失敗，{retry_seconds} 秒後重試：{error:#}"
                 )));
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(retry_seconds)) => {},
@@ -200,7 +224,9 @@ async fn client_loop(
             }
         };
         retry_seconds = 1;
-        let _ = event_tx.send(NetEvent::Status("伺服器已連線".to_owned()));
+        if !lan {
+            let _ = event_tx.send(NetEvent::Status("伺服器已連線".to_owned()));
+        }
         let (mut socket_tx, mut socket_rx) = socket.split();
 
         match &role {
@@ -287,7 +313,7 @@ async fn client_loop(
                             }
                         }
                         Some(Outbound::Binary(bytes)) => {
-                            if url == "lan://discover" {
+                            if lan {
                                 if socket_tx.send(Message::Binary(bytes.into())).await.is_err() { break; }
                             } else if let Some(session) = crate::protocol::split_relay_frame(&bytes).and_then(|(sid,_)| directs.get(sid)) {
                                 if !matches!(tokio::time::timeout(Duration::from_secs(10), session.packets.send(bytes)).await, Ok(Ok(()))) { break; }
@@ -304,7 +330,7 @@ async fn client_loop(
                             match serde_json::from_str::<ServerMessage>(&text) {
                                 Ok(message) => {
                                     match &message {
-                                        ServerMessage::SessionAccepted { session_id, .. } if url != "lan://discover" => {
+                                        ServerMessage::SessionAccepted { session_id, .. } if !lan => {
                                             directs.entry(session_id.clone()).or_insert_with(|| {
                                                 crate::p2p::spawn(session_id.clone(), matches!(role, ClientRole::Host { .. }), direct_events.clone())
                                             });
@@ -335,7 +361,7 @@ async fn client_loop(
                             }
                         }
                         Some(Ok(Message::Binary(bytes))) => {
-                            if url == "lan://discover" { let _ = event_tx.send(NetEvent::Binary(bytes.to_vec())); }
+                            if lan { let _ = event_tx.send(NetEvent::Binary(bytes.to_vec())); }
                         }
                         Some(Ok(Message::Ping(bytes))) => {
                             let _ = socket_tx.send(Message::Pong(bytes)).await;
@@ -368,6 +394,93 @@ where
     let text = serde_json::to_string(&message)?;
     socket.send(Message::Text(text.into())).await?;
     Ok(())
+}
+
+type ServerSocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn open_socket(url: &str) -> Result<ServerSocket> {
+    let connecting = connect_async_with_config(url, None, true);
+    match tokio::time::timeout(Duration::from_secs(10), connecting).await {
+        Ok(Ok((socket, _))) => Ok(socket),
+        Ok(Err(Error::Http(response))) => Err(match response.status().as_u16() {
+            404 => anyhow!("網址不正確，或金鑰已經更換"),
+            429 => anyhow!("伺服器今天的用量已達上限"),
+            503 => anyhow!("伺服器還沒有設定金鑰"),
+            status => anyhow!("伺服器回應錯誤 {status}"),
+        }),
+        Ok(Err(error)) => Err(anyhow!("連不到伺服器（{error}）")),
+        Err(_) => Err(anyhow!("伺服器沒有回應")),
+    }
+}
+
+/// What someone pasted, in the form in which it is kept.
+pub fn server_address(text: &str) -> Result<String> {
+    let text = text.trim().trim_end_matches('/');
+    let text = text.strip_suffix("/ws").unwrap_or(text);
+    anyhow::ensure!(!text.is_empty(), "請填入伺服器網址");
+    let address = if let Some(rest) = text.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if text.contains("://") {
+        text.to_owned()
+    } else {
+        format!("wss://{text}")
+    };
+    let parsed = url::Url::parse(&address).map_err(|_| anyhow!("網址格式不正確"))?;
+    let host = parsed.host_str().unwrap_or_default();
+    let nearby = host == "localhost"
+        || host.parse::<std::net::IpAddr>().is_ok_and(|ip| match ip {
+            std::net::IpAddr::V4(ip) => ip.is_loopback() || ip.is_private(),
+            std::net::IpAddr::V6(ip) => ip.is_loopback(),
+        });
+    anyhow::ensure!(nearby || host.contains('.'), "網址格式不正確");
+    anyhow::ensure!(
+        parsed.scheme() == "wss" || (parsed.scheme() == "ws" && nearby),
+        "伺服器網址必須以 wss:// 開頭"
+    );
+    Ok(address)
+}
+
+/// The server without the key in its address, so that a new key changes
+/// nothing about which computers were saved for it.
+pub fn server_scope(address: &str) -> &str {
+    let address = address.trim();
+    let start = address.find("://").map_or(0, |at| at + 3);
+    let end = address[start..]
+        .find('/')
+        .map_or(address.len(), |at| start + at);
+    &address[..end]
+}
+
+/// Whether a server of this app answers there. Waits for the network.
+pub fn check_server(address: &str) -> Result<()> {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async {
+        let mut socket = open_socket(&websocket_url(address)).await?;
+        send_text(&mut socket, ClientMessage::Ping).await?;
+        // Others may come first, such as a sign of life.
+        let answer = async {
+            loop {
+                match socket.next().await {
+                    Some(Ok(Message::Text(text))) => break Some(text),
+                    Some(Ok(_)) => {}
+                    _ => break None,
+                }
+            }
+        };
+        let answer = tokio::time::timeout(Duration::from_secs(10), answer).await;
+        let _ = socket.close(None).await;
+        let known = answer
+            .ok()
+            .flatten()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .is_some_and(|message| matches!(message, ServerMessage::Pong));
+        anyhow::ensure!(known, "這個網址不是 Open-MyDesk 的伺服器");
+        Ok(())
+    })
 }
 
 fn websocket_url(server_url: &str) -> String {
@@ -420,6 +533,39 @@ mod tests {
         let mut tasks = tokio::task::JoinSet::new();
         tasks.spawn(crate::relay::run_server(address, data, None));
         full_session(format!("ws://{address}")).await;
+
+        let check = |path: &str| {
+            let address = format!("ws://{address}{path}");
+            tokio::task::spawn_blocking(move || check_server(&address))
+        };
+        check("").await.unwrap().unwrap();
+        let error = check("/wrong-key").await.unwrap().unwrap_err();
+        assert!(error.to_string().contains("網址不正確"), "{error}");
+    }
+
+    #[test]
+    fn server_addresses_are_kept_in_one_form() {
+        let key = "wss://desk.example.workers.dev/A-key_1";
+        for pasted in [
+            key,
+            " https://desk.example.workers.dev/A-key_1/ \n",
+            "desk.example.workers.dev/A-key_1/ws",
+        ] {
+            assert_eq!(server_address(pasted).unwrap(), key);
+        }
+        assert_eq!(websocket_url(key), format!("{key}/ws"));
+        assert_eq!(server_scope(key), "wss://desk.example.workers.dev");
+        assert_eq!(server_scope("ws://127.0.0.1:9001"), "ws://127.0.0.1:9001");
+        assert!(server_address("ws://192.168.1.5:9001").is_ok());
+        for refused in [
+            "",
+            "  ",
+            "ws://example.com/key",
+            "http://example.com",
+            "wss://",
+        ] {
+            assert!(server_address(refused).is_err(), "{refused}");
+        }
     }
 
     /// Runs the same session against a deployed coordination service:
@@ -460,7 +606,8 @@ mod tests {
             })
         ));
         let controller = spawn_controller(
-            url.clone(),
+            true,
+            Some(url.clone()),
             device_id.clone(),
             "integration controller".into(),
             true,
@@ -564,7 +711,13 @@ mod tests {
         ));
         // The next controller connects while this one is in control, and stays
         // connected when the host ends the earlier session.
-        let next = spawn_controller(url.clone(), device_id.clone(), "next".into(), true);
+        let next = spawn_controller(
+            true,
+            Some(url.clone()),
+            device_id.clone(),
+            "next".into(),
+            true,
+        );
         let offer = wait(&host, |e| {
             matches!(e, NetEvent::Server(ServerMessage::SessionOffer { .. }))
         })

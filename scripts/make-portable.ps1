@@ -41,12 +41,7 @@ New-Item -ItemType Directory -Force -Path $dest | Out-Null
 Copy-Item "target\release\open-mydesk.exe"        (Join-Path $dest "Open-MyDesk.exe")
 Copy-Item "target\release\open-mydesk-server.exe" (Join-Path $dest "Open-MyDesk-Server.exe")
 Copy-Item "README.md"                            $dest
-Copy-Item "auth-config.example.json"             $dest
-Copy-Item "network-config.example.json"          $dest
-# Written by deploy-signaling.ps1; makes the package work across networks.
-if (Test-Path "network-config.json") { Copy-Item "network-config.json" $dest }
 New-Item -ItemType Directory -Force -Path (Join-Path $dest "docs") | Out-Null
-Copy-Item "docs\AUTH_SETUP.md" (Join-Path $dest "docs")
 Copy-Item "docs\P2P.md" (Join-Path $dest "docs")
 New-Item -ItemType Directory -Force -Path (Join-Path $dest "scripts") | Out-Null
 Copy-Item "scripts\start-p2p-signaling.ps1","scripts\Caddyfile.example" (Join-Path $dest "scripts")

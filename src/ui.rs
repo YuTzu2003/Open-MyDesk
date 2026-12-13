@@ -9,16 +9,23 @@ use eframe::egui::{
 use remotedesk::{
     config::AppConfig,
     history::{Outcome, Record},
-    peers::Computer,
-    protocol::{ClientMessage, SecretKind},
+    peers::{self, Computer},
+    protocol::ClientMessage,
     session,
-    specs::Specs,
 };
 
-use super::{BOLD, Page, RemoteDeskApp, ShownSpecs, media::lock, video_settings};
+use super::{BOLD, Page, RemoteDeskApp, media::lock, video_settings};
 
 const BACKGROUND: Color32 = Color32::from_rgb(255, 255, 255);
 const BAR: Color32 = Color32::from_rgb(248, 249, 246);
+/// Behind the cards, a little darker than them.
+const PAGE: Color32 = Color32::from_rgb(250, 251, 248);
+const SHADOW: egui::Shadow = egui::Shadow {
+    offset: [0, 3],
+    blur: 14,
+    spread: 0,
+    color: Color32::from_black_alpha(34),
+};
 const SURFACE: Color32 = Color32::from_rgb(255, 255, 255);
 const RAISED: Color32 = Color32::from_rgb(246, 247, 243);
 const HOVER: Color32 = Color32::from_rgb(241, 248, 224);
@@ -31,6 +38,8 @@ const ONLINE: Color32 = Color32::from_rgb(52, 199, 137);
 /// `ONLINE`, dark enough for text.
 const CONNECTED: Color32 = Color32::from_rgb(20, 128, 84);
 const BUSY: Color32 = Color32::from_rgb(245, 178, 70);
+const SESSION_BAR: Color32 = Color32::from_rgb(30, 31, 34);
+const SESSION_TAB: Color32 = Color32::from_rgb(52, 54, 58);
 const DANGER: Color32 = Color32::from_rgb(185, 45, 60);
 const DEVICE_ID: Color32 = Color32::from_rgb(218, 30, 40);
 
@@ -54,29 +63,21 @@ impl RemoteDeskApp {
         let ctx = ui.ctx().clone();
         self.draw_incoming_offer(&ctx);
 
-        if self.login.account.is_none() && !self.login.guest {
-            page_panel().show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| self.draw_login(ui, &ctx));
-            });
-            return;
-        }
-
         let in_session = self.controller_started_at.is_some();
-        // The fullscreen toggle lives in the session toolbar, so leave
-        // fullscreen when the session that showed it is gone.
+        // The fullscreen toggle lives in the session bar, so leave fullscreen
+        // when the session that showed it is gone.
         if self.fullscreen && !in_session {
-            self.fullscreen = false;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+            self.set_fullscreen(&ctx, false);
         }
         let show_session = in_session && self.page == Page::Control;
-        if show_session && !self.fullscreen {
-            self.draw_header(ui);
-        }
-        // A sign-out clicked in the header takes effect immediately.
-        if self.login.account.is_none() && !self.login.guest {
-            return;
+        let dark = if show_session {
+            egui::SystemTheme::Dark
+        } else {
+            egui::SystemTheme::Light
+        };
+        if self.window_theme != Some(dark) {
+            self.window_theme = Some(dark);
+            ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(dark));
         }
         self.draw_host_banner(ui);
         self.draw_specs_dialog(&ctx);
@@ -88,20 +89,26 @@ impl RemoteDeskApp {
         self.draw_rename_dialog(&ctx);
         self.draw_sidebar(ui);
         self.draw_status_bar(ui);
-        if matches!(self.page, Page::Control | Page::Computers) {
+        if self.page == Page::Control {
             self.draw_address_bar(ui);
         }
-        page_panel().show(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt(self.page as u8)
-                .auto_shrink([false, false])
-                .show(ui, |ui| match self.page {
-                    Page::Control => self.draw_home(ui),
-                    Page::Computers => self.draw_computers(ui),
-                    Page::History => self.draw_history(ui),
-                    Page::Settings => self.draw_settings(ui),
-                });
-        });
+        let page = egui::CentralPanel::default()
+            .frame(Frame::new().fill(PAGE))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt(self.page as u8)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        // Inside of the scroll area, which would cut off shadows.
+                        let margin = Frame::new().inner_margin(PAGE_MARGIN as f32);
+                        margin.show(ui, |ui| match self.page {
+                            Page::Control => self.draw_home(ui),
+                            Page::History => self.draw_history(ui),
+                            Page::Settings => self.draw_settings(ui),
+                        });
+                    });
+            });
+        edge_shadows(ui, page.response.rect);
     }
 
     fn draw_sidebar(&mut self, ui: &mut Ui) {
@@ -115,11 +122,8 @@ impl RemoteDeskApp {
                     ui.label(RichText::new("Open-MyDesk").size(18.0).strong());
                 });
                 ui.add_space(30.0);
-                for (page, label) in [
-                    (Page::Control, "我的工作區"),
-                    (Page::Computers, "所有裝置"),
-                    (Page::History, "連線紀錄"),
-                ] {
+                for (page, label) in [(Page::Control, "我的工作區"), (Page::History, "連線紀錄")]
+                {
                     if ui
                         .add_sized(
                             [ui.available_width(), 40.0],
@@ -140,30 +144,14 @@ impl RemoteDeskApp {
                 {
                     self.page = Page::Settings;
                 }
-                ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-                    if ui.add(secondary("登出", ui.available_width())).clicked() {
-                        self.sign_out();
-                    }
-                    ui.label(
-                        RichText::new(
-                            self.login
-                                .account
-                                .as_ref()
-                                .map(|a| a.email.as_str())
-                                .unwrap_or("訪客模式"),
-                        )
-                        .color(MUTED),
-                    );
-                });
             });
     }
 
     pub(super) fn current_id(&self) -> Option<&str> {
-        if self.config.lan_mode {
-            self.config.lan_device_id.as_deref()
-        } else {
-            self.config.device_id.as_deref()
-        }
+        // It also answers to the other one in the local network.
+        let server = !self.config.server_url.is_empty();
+        let known = self.config.device_id.as_deref().filter(|_| server);
+        known.or(self.config.lan_device_id.as_deref())
     }
 
     fn host_color(&self) -> Color32 {
@@ -211,45 +199,10 @@ impl RemoteDeskApp {
         }
     }
 
-    fn draw_header(&mut self, ui: &mut Ui) {
-        bar(Panel::top("header"), BAR, 0).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.set_height(48.0);
-                logo(ui, 22.0);
-                ui.label(RichText::new("Open-MyDesk").size(17.0).strong());
-                ui.add_space(16.0);
-                ui.spacing_mut().item_spacing.x = 4.0;
-                let home = if self.controller_started_at.is_some() {
-                    format!("遠端 {}", group_id(&self.controller_target))
-                } else {
-                    "新連線".to_owned()
-                };
-                for (page, label) in [
-                    (Page::Control, home.as_str()),
-                    (Page::Computers, "電腦清單"),
-                    (Page::History, "連線紀錄"),
-                    (Page::Settings, "設定"),
-                ] {
-                    if tab(ui, label, self.page == page) {
-                        self.page = page;
-                    }
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 12.0;
-                    if ui.add(secondary("登出", 72.0)).clicked() {
-                        self.sign_out();
-                        ui.ctx()
-                            .send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-                    }
-                    if let Some(account) = &self.login.account {
-                        ui.add(egui::Label::new(&account.email).truncate())
-                            .on_hover_text(format!("帳號 ID：{}", account.uid));
-                    } else {
-                        ui.label(RichText::new("訪客模式").color(MUTED));
-                    }
-                });
-            });
-        });
+    fn set_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
+        self.fullscreen = on;
+        self.fullscreen_since = on.then(std::time::Instant::now);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
     }
 
     fn draw_status_bar(&mut self, ui: &mut Ui) {
@@ -260,17 +213,7 @@ impl RemoteDeskApp {
                 dot(ui, self.host_color());
                 ui.label(RichText::new(&self.host_status).small().color(MUTED));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(if self.config.lan_mode {
-                            "區網直連"
-                        } else {
-                            "跨網路 P2P"
-                        })
-                        .small()
-                        .color(MUTED),
-                    );
                     if !self.notice.is_empty() {
-                        ui.separator();
                         ui.add(
                             egui::Label::new(RichText::new(&self.notice).small().color(TEXT))
                                 .truncate(),
@@ -284,23 +227,12 @@ impl RemoteDeskApp {
     /// Anything the person at this computer must see or be able to stop, on
     /// every page.
     fn draw_host_banner(&mut self, ui: &mut Ui) {
-        if self.host_session.is_none() && self.host_code.is_none() {
+        if self.host_session.is_none() {
             return;
         }
         bar(Panel::top("host-banner"), RAISED, 10).show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.set_height(CONTROL_HEIGHT);
-                if let Some(code) = &self.host_code {
-                    ui.label("本次驗證碼");
-                    ui.label(
-                        RichText::new(code)
-                            .monospace()
-                            .size(24.0)
-                            .strong()
-                            .color(ACCENT_TEXT),
-                    );
-                    ui.label(RichText::new("請告知連線對方").color(MUTED));
-                }
                 let Some((id, name, control, started)) = self.host_session.as_ref().map(|s| {
                     (
                         s.session_id.clone(),
@@ -317,8 +249,8 @@ impl RemoteDeskApp {
                         "{name} 正在{}這台電腦",
                         if control { "操控" } else { "觀看" }
                     ));
-                } else if self.host_code.is_none() {
-                    ui.label(format!("{name} 正在驗證密碼"));
+                } else {
+                    ui.label(format!("{name} 正在連線"));
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let (label, reason) = if started {
@@ -367,9 +299,7 @@ impl RemoteDeskApp {
                     .add(secondary("加入清單", 120.0).min_size(size))
                     .clicked()
                 {
-                    self.computers.id = self.controller_target.trim().to_owned();
-                    self.computers.name.clear();
-                    self.page = Page::Computers;
+                    self.add_computer();
                 }
             });
             if !self.connecting && self.controller_status != "尚未連線" {
@@ -378,26 +308,22 @@ impl RemoteDeskApp {
         });
     }
 
-    /// Shows how the connection proceeds, and takes the password or code.
+    /// Shows how the connection proceeds, and takes the password.
     fn draw_connect_dialog(&mut self, ctx: &egui::Context) {
         if !self.connecting {
             return;
         }
         let idle = self.controller_client.is_none();
-        let code = self
-            .controller_ready
-            .as_ref()
-            .is_some_and(|ready| matches!(ready.secret_kind, SecretKind::OneTimeCode));
         // Unknown until the other side answered.
         let (password, confirm) = self.controller_options.unwrap_or((true, true));
-        let asking = !idle && !code && !self.controller_unattended;
+        // Once they agreed, or the password is being checked, nothing is left to do.
+        let asking = !idle && !self.controller_unattended && self.controller_ready.is_none();
         let password_field = password && (idle || asking);
-        let network = self.network_scope();
         let name = self
             .computers
             .store
             .as_ref()
-            .and_then(|store| store.computers(&network).ok())
+            .and_then(|store| store.computers().ok())
             .and_then(|computers| {
                 let target = &self.controller_target;
                 computers.into_iter().find(|c| c.device_id == *target)
@@ -419,11 +345,9 @@ impl RemoteDeskApp {
                 if name.is_some() {
                     ui.label(RichText::new(id).color(MUTED));
                 }
-                if code {
-                    ui.label("對方已同意。請輸入對方電腦顯示的 6 位驗證碼");
-                } else if idle {
+                if idle {
                     ui.label(RichText::new(&self.controller_status).color(DANGER));
-                } else if confirm || self.controller_unattended {
+                } else if confirm || !asking {
                     ui.horizontal(|ui| {
                         ui.add(egui::Spinner::new().size(16.0).color(ACCENT_TEXT));
                         ui.label(if asking && self.controller_options.is_some() {
@@ -433,7 +357,7 @@ impl RemoteDeskApp {
                         });
                     });
                 }
-                if !password && !code {
+                if !password {
                     let text = "對方沒有設定密碼，只能由對方在那台電腦上確認。";
                     ui.label(RichText::new(text).color(DANGER));
                 } else if password_field {
@@ -443,11 +367,10 @@ impl RemoteDeskApp {
                         "請輸入對方電腦的密碼："
                     });
                 }
-                if code || password_field {
-                    let hint = if code { "驗證碼" } else { "密碼" };
+                if password_field {
                     let secret = ui.add(
-                        input(&mut self.controller_secret, hint)
-                            .password(!code)
+                        input(&mut self.controller_secret, "密碼")
+                            .password(true)
                             .desired_width(ui.available_width()),
                     );
                     submit = secret.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -455,15 +378,13 @@ impl RemoteDeskApp {
                         secret.request_focus();
                     }
                     english_only(ui, &secret);
-                    if !code {
-                        ui.checkbox(&mut self.remember_password, "記住密碼，下次直接連線");
-                    }
+                    ui.checkbox(&mut self.remember_password, "記住密碼，下次直接連線");
                 }
                 ui.add_space(4.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     let width = (ui.available_width() - 8.0) / 2.0;
-                    if code || password_field || idle {
+                    if password_field || idle {
                         // Without a password, only asking once more is left.
                         let ready = idle || !self.controller_secret.is_empty();
                         submit |= ui.add_enabled(ready, primary("連線", width)).clicked();
@@ -488,16 +409,16 @@ impl RemoteDeskApp {
             ui.add(egui::Label::new(RichText::new(&self.host_status).color(MUTED)).truncate());
         });
         ui.add_space(16.0);
-        let rect = equal_row(ui, 1, 152.0)[0];
+        let rect = equal_row(ui, 1, 162.0)[0];
         card_at(ui, rect, |ui| {
             ui.with_layout(Layout::top_down(Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
                 ui.label(RichText::new("這台電腦的 ID").color(MUTED));
                 let (line, _) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
+                    ui.allocate_exact_size(vec2(ui.available_width(), 54.0), Sense::hover());
                 if let Some(id) = self.current_id().map(str::to_owned) {
                     let text = group_id(&id);
-                    let font = bold(ui.ctx(), 34.0);
+                    let font = bold(ui.ctx(), 42.0);
                     let size = ui
                         .painter()
                         .layout_no_wrap(text.clone(), font.clone(), DEVICE_ID)
@@ -530,27 +451,33 @@ impl RemoteDeskApp {
             });
         });
         ui.add_space(12.0);
-        section_header(ui, "我的電腦", |ui| {
-            if ui.add(secondary("管理清單", 104.0)).clicked() {
-                self.page = Page::Computers;
-            }
-        });
-        self.draw_tiles(ui, false);
+        self.draw_tiles(ui);
         if cfg!(windows) && !self.starts_with_windows {
-            ui.add_space(12.0);
-            let rect = equal_row(ui, 1, 64.0)[0];
-            paint_card(ui, rect);
-            let mut line = ui.new_child(
-                UiBuilder::new()
-                    .max_rect(rect.shrink2(vec2(20.0, 12.0)))
-                    .layout(Layout::right_to_left(Align::Center)),
-            );
-            if line.add(secondary("啟用", 136.0)).clicked() {
+            let text = "開機後自動在背景執行，不用打開程式也能連到這台電腦";
+            if offer_row(ui, text, "啟用", true) {
                 self.change_start_with_windows(true);
             }
-            line.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                ui.label("開機後自動在背景執行，不用打開程式也能連到這台電腦");
-            });
+        }
+        if self.config.server_url.is_empty() {
+            let text = "目前只能連到同一個區域網路的電腦，填入伺服器網址就能跨網路連線";
+            if offer_row(ui, text, "填入網址", true) {
+                self.page = Page::Settings;
+                self.settings_tab = SettingsTab::Connection;
+            }
+        }
+        // Declined before, or not answered yet.
+        let known = self.take_over_known.load(Ordering::Relaxed);
+        if cfg!(windows) && known && !self.can_take_over.load(Ordering::Relaxed) {
+            let waiting = self.changing_take_over.is_some();
+            let label = if waiting {
+                "請按「是」…"
+            } else {
+                "授權"
+            };
+            let text = "這台電腦用過 Windows 遠端桌面後也能連進來，需要授權一次";
+            if offer_row(ui, text, label, !waiting) {
+                self.change_take_over(true);
+            }
         }
     }
 
@@ -573,51 +500,34 @@ impl RemoteDeskApp {
         }
     }
 
-    fn draw_computers(&mut self, ui: &mut Ui) {
-        card().show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new("新增或更新電腦").size(17.0).strong());
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let width = (ui.available_width() - 104.0 - 16.0) / 2.0;
-                let id = ui.add(input(&mut self.computers.id, "裝置 ID").desired_width(width));
-                english_only(ui, &id);
-                ui.add(
-                    input(&mut self.computers.name, "自訂名稱，例如：家裡桌機")
-                        .desired_width(width),
-                );
-                if ui
-                    .add_enabled(self.computers.store.is_some(), primary("儲存", 104.0))
-                    .clicked()
-                {
-                    self.save_computer();
-                }
-            });
-        });
-        ui.add_space(12.0);
-        section_header(ui, "電腦清單", |ui| {
-            if ui.add(secondary("重新整理", 104.0)).clicked() {
-                self.computers.last_refresh = None;
-                self.refresh_computer_status();
-            }
-            ui.add(input(&mut self.computers.search, "搜尋名稱或 ID").desired_width(240.0));
-        });
-        self.draw_tiles(ui, true);
-    }
-
-    fn save_computer(&mut self) {
-        let network = self.network_scope();
+    /// Keeps the typed ID in the list, and asks for a name.
+    pub(super) fn add_computer(&mut self) {
         let Some(store) = &self.computers.store else {
             return;
         };
-        match store.save_computer(&network, &self.computers.id, &self.computers.name) {
-            Ok(()) => {
-                self.computers.id.clear();
-                self.computers.name.clear();
-                self.computers.message = "電腦已儲存".into();
-                self.computers.last_refresh = None;
+        let added = peers::normalize_id(&self.controller_target).and_then(|id| {
+            let known = store.computers()?.into_iter();
+            if let Some(computer) = known.into_iter().find(|c| c.device_id == id) {
+                return Ok((id, Some(computer.name)));
             }
-            Err(error) => self.computers.message = format!("{error:#}"),
+            store.save_computer(&id, "")?;
+            Ok((id, None))
+        });
+        match added {
+            Ok((_, Some(name))) => {
+                self.controller_status = format!("已經在清單中：{name}");
+            }
+            Ok((id, None)) => {
+                self.computers.message.clear();
+                self.computers.last_refresh = None;
+                self.controller_status = "已加入清單".to_owned();
+                self.computers.renaming = Some(super::Renaming {
+                    id,
+                    name: String::new(),
+                    opened: false,
+                });
+            }
+            Err(error) => self.controller_status = format!("{error:#}"),
         }
     }
 
@@ -664,13 +574,11 @@ impl RemoteDeskApp {
         if cancel {
             self.computers.renaming = None;
         } else if save && let Some(renaming) = self.computers.renaming.take() {
-            let network = self.network_scope();
             if let Some(store) = &self.computers.store {
-                self.computers.message =
-                    match store.save_computer(&network, &renaming.id, &renaming.name) {
-                        Ok(()) => String::new(),
-                        Err(error) => format!("無法儲存名稱：{error:#}"),
-                    };
+                self.computers.message = match store.save_computer(&renaming.id, &renaming.name) {
+                    Ok(()) => String::new(),
+                    Err(error) => format!("無法儲存名稱：{error:#}"),
+                };
             }
         }
     }
@@ -703,19 +611,15 @@ impl RemoteDeskApp {
                             ui.add(egui::Label::new(value).wrap());
                         });
                     }
-                    if let Some(at) = at {
-                        let text = format!("{} 連線時的資料", display_time(Some(at)));
-                        ui.label(RichText::new(text).size(13.0).color(MUTED));
-                    }
+                    let text = format!("{} 連線時的資料", display_time(Some(at)));
+                    ui.label(RichText::new(text).size(13.0).color(MUTED));
                 } else {
                     ui.label(
-                        "還沒有這台電腦的配備資料。兩台都更新到新版後，連線一次就會自動取得；對方也可以在「設定 → 安全性」關閉。",
+                        "還沒有這台電腦的配備資料。兩台都更新到新版後，連線一次就會自動取得。",
                     );
                 }
                 ui.add_space(4.0);
-                close = ui
-                    .add(secondary("關閉", ui.available_width()))
-                    .clicked();
+                close = ui.add(secondary("關閉", ui.available_width())).clicked();
             });
         if close || dialog.should_close() {
             self.computers.showing = None;
@@ -771,7 +675,7 @@ impl RemoteDeskApp {
         }
         if self.history.incoming && self.history.wrong_attempts > 0 {
             let count = self.history.wrong_attempts;
-            let text = format!("最近 30 天有 {count} 次密碼或驗證碼輸入錯誤。");
+            let text = format!("最近 30 天有 {count} 次密碼輸入錯誤。");
             ui.label(RichText::new(text).color(DANGER));
         }
         ui.add_space(4.0);
@@ -803,12 +707,8 @@ impl RemoteDeskApp {
         }
     }
 
-    fn draw_tiles(&mut self, ui: &mut Ui, use_search: bool) {
-        if !self.computers.message.is_empty() {
-            ui.label(RichText::new(&self.computers.message).color(MUTED));
-        }
-        let network = self.network_scope();
-        let mut computers = match self.computers.store.as_ref().map(|s| s.computers(&network)) {
+    fn draw_tiles(&mut self, ui: &mut Ui) {
+        let mut computers = match self.computers.store.as_ref().map(|s| s.computers()) {
             Some(Ok(computers)) => computers,
             Some(Err(error)) => {
                 ui.label(format!("無法讀取清單：{error:#}"));
@@ -817,7 +717,17 @@ impl RemoteDeskApp {
             None => return,
         };
         let empty = computers.is_empty();
-        if use_search {
+        // Only worth the space in a long list.
+        let search = computers.len() > 8;
+        section_header(ui, "我的電腦", |ui| {
+            if search {
+                ui.add(input(&mut self.computers.search, "搜尋名稱或 ID").desired_width(240.0));
+            }
+        });
+        if !self.computers.message.is_empty() {
+            ui.label(RichText::new(&self.computers.message).color(MUTED));
+        }
+        if search {
             let query = self.computers.search.trim().to_lowercase();
             computers.retain(|c| {
                 c.name.to_lowercase().contains(&query)
@@ -844,14 +754,14 @@ impl RemoteDeskApp {
         let columns = (((ui.available_width() + GAP) / (200.0 + GAP)) as usize).clamp(1, 6);
         let tile_width = (ui.available_width() - GAP * (columns - 1) as f32) / columns as f32;
         for row in computers.chunks(columns) {
-            let rects = equal_row(ui, columns, tile_width * PREVIEW_SHAPE + 112.0);
+            let rects = equal_row(ui, columns, tile_width * PREVIEW_SHAPE + 98.0);
             for (computer, rect) in row.iter().zip(rects) {
-                self.draw_tile(ui, rect, computer, &network);
+                self.draw_tile(ui, rect, computer);
             }
         }
     }
 
-    fn draw_tile(&mut self, ui: &mut Ui, rect: Rect, computer: &Computer, network: &str) {
+    fn draw_tile(&mut self, ui: &mut Ui, rect: Rect, computer: &Computer) {
         let (status, color) = match self
             .computers
             .states
@@ -860,7 +770,6 @@ impl RemoteDeskApp {
         {
             Some(s) if s.online && s.busy => ("使用中", BUSY),
             Some(s) if s.online => ("在線", ONLINE),
-            Some(_) if self.config.lan_mode => ("未回應", MUTED),
             Some(_) => ("離線", MUTED),
             None => ("狀態未知", MUTED),
         };
@@ -875,18 +784,18 @@ impl RemoteDeskApp {
             se: 0,
         };
         ui.painter().rect_filled(preview, top_corners, RAISED);
-        let key = (network.to_owned(), computer.device_id.clone());
+        let key = computer.device_id.clone();
         let texture = self.computers.thumbnails.entry(key).or_insert_with(|| {
             let bytes = self
                 .computers
                 .store
                 .as_ref()?
-                .thumbnail(network, &computer.device_id)
+                .thumbnail(&computer.device_id)
                 .ok()??;
             let image = image::load_from_memory(&bytes).ok()?.to_rgba8();
             let size = [image.width() as usize, image.height() as usize];
             Some(ui.ctx().load_texture(
-                format!("computer-thumbnail-{network}-{}", computer.device_id),
+                format!("computer-thumbnail-{}", computer.device_id),
                 egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw()),
                 egui::TextureOptions::LINEAR,
             ))
@@ -901,8 +810,23 @@ impl RemoteDeskApp {
                     .with_texture(texture.id(), Rect::from_center_size(pos2(0.5, 0.5), shown)),
             );
         } else {
-            monitor_icon(ui.painter(), preview.center(), color);
+            monitor_icon(ui.painter(), preview.center() - vec2(0.0, 8.0), color);
         }
+        // Dark towards the bottom, for the ID to be readable on any picture.
+        let shade = Rect::from_min_max(
+            pos2(preview.left(), preview.bottom() - preview.height() * 0.55),
+            preview.max,
+        );
+        let (clear, dark) = (Color32::TRANSPARENT, Color32::from_black_alpha(190));
+        ui.painter()
+            .add(gradient(shade, [clear, clear, dark, dark]));
+        ui.painter().text(
+            preview.left_bottom() + vec2(12.0, -8.0),
+            egui::Align2::LEFT_BOTTOM,
+            group_id(&computer.device_id),
+            bold(ui.ctx(), 18.0),
+            Color32::WHITE,
+        );
 
         // Keyed by device so an open menu stays with its computer when the
         // list is filtered or reordered.
@@ -938,24 +862,27 @@ impl RemoteDeskApp {
             .clicked()
         {
             if let Some(store) = &self.computers.store {
-                if let Err(error) = store.favorite(network, &computer.device_id, !computer.favorite)
-                {
+                if let Err(error) = store.favorite(&computer.device_id, !computer.favorite) {
                     self.computers.message = format!("{error:#}");
                 }
             }
         }
 
-        ui.add(egui::Label::new(RichText::new(&computer.name).strong()).truncate());
         ui.horizontal(|ui| {
-            ui.set_height(18.0);
-            let id = group_id(&computer.device_id);
-            ui.label(RichText::new(id).size(13.0).color(MUTED));
+            ui.set_height(28.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new(status).size(13.0).color(color))
+                ui.label(RichText::new(status).size(14.0).color(color))
                     .on_hover_text(format!(
                         "最後在線：{}",
                         display_time(computer.last_seen.as_deref())
                     ));
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    // Without a name of its own it shows its ID.
+                    let named = computer.name != computer.device_id;
+                    let name = if named { &computer.name } else { "未命名" };
+                    let name = RichText::new(name).font(bold(ui.ctx(), 19.0)).color(TEXT);
+                    ui.add(egui::Label::new(name).truncate());
+                });
             });
         });
         bottom_row(ui, |ui, width| {
@@ -988,22 +915,19 @@ impl RemoteDeskApp {
                     }
                     if computer.has_password && ui.button("忘記密碼").clicked() {
                         if let Some(store) = &self.computers.store
-                            && let Err(error) =
-                                store.set_password(network, &computer.device_id, None)
+                            && let Err(error) = store.set_password(&computer.device_id, None)
                         {
                             self.computers.message = format!("{error:#}");
                         }
                     }
                     if ui.button("移出清單").clicked() {
                         if let Some(store) = &self.computers.store {
-                            if let Err(error) = store.forget(network, &computer.device_id) {
+                            if let Err(error) = store.forget(&computer.device_id) {
                                 self.computers.message = format!("{error:#}");
                             }
                         }
                         self.computers.states.remove(&computer.device_id);
-                        self.computers
-                            .thumbnails
-                            .remove(&(network.to_owned(), computer.device_id.clone()));
+                        self.computers.thumbnails.remove(&computer.device_id);
                     }
                 },
             );
@@ -1043,35 +967,27 @@ impl RemoteDeskApp {
 
     fn settings_general(&mut self, ui: &mut Ui) {
         settings_title(ui, "一般");
-        let idle = self.host_client.is_none() && self.controller_client.is_none();
         row(ui, "裝置 ID", |ui| {
             match self.current_id().map(group_id) {
                 Some(id) => {
+                    let font = bold(ui.ctx(), 17.0);
+                    ui.label(RichText::new(&id).font(font).color(DEVICE_ID));
                     let (icon, _) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
                     if copy_button(ui, icon).clicked() {
                         ui.ctx().copy_text(id.replace(' ', ""));
                         self.notice = "已複製裝置 ID".to_owned();
                     }
-                    let font = bold(ui.ctx(), 17.0);
-                    ui.label(RichText::new(id).font(font).color(DEVICE_ID));
                 }
                 None => {
-                    ui.label("尚未註冊");
+                    ui.label("尚未取得");
                 }
             }
         });
-        row(ui, "遠端存取", |ui| {
-            self.host_toggle(ui, 128.0);
-            dot(ui, self.host_color());
-            ui.add(egui::Label::new(RichText::new(&self.host_status).color(MUTED)).truncate());
-        });
         row(ui, "本機名稱", |ui| {
-            ui.add_enabled_ui(idle, |ui| {
-                ui.add(input(&mut self.config.display_name, "").desired_width(280.0));
-                if ui.add(primary("儲存", 88.0)).clicked() {
-                    self.save_config();
-                }
-            });
+            ui.add(input(&mut self.config.display_name, "").desired_width(280.0));
+            if ui.add(primary("儲存", 88.0)).clicked() {
+                self.save_config();
+            }
         });
         #[cfg(windows)]
         row(ui, "開機自動執行", |ui| {
@@ -1121,101 +1037,90 @@ impl RemoteDeskApp {
             }
             ui.add(egui::Label::new(RichText::new(&self.export_status).color(MUTED)).truncate());
         });
-        if !idle {
-            locked_hint(ui);
-        }
     }
 
     fn settings_connection(&mut self, ui: &mut Ui) {
         settings_title(ui, "連線");
-        let idle = self.host_client.is_none() && self.controller_client.is_none();
-        ui.add_enabled_ui(idle, |ui| {
-            row(ui, "連線方式", |ui| {
-                for (lan_mode, label) in [(true, "區網直連"), (false, "跨網路 P2P")] {
-                    let selected = self.config.lan_mode == lan_mode;
-                    let choice = if selected {
-                        primary(label, 136.0)
-                    } else {
-                        secondary(label, 136.0)
-                    };
-                    if ui.add(choice.selected(selected)).clicked() && !selected {
-                        self.config.lan_mode = lan_mode;
-                        self.save_config();
-                    }
-                }
-            });
-            if !self.config.lan_mode {
-                row(ui, "ID 協調服務", |ui| {
-                    let url =
-                        ui.add(input(&mut self.config.server_url, "wss://").desired_width(280.0));
-                    english_only(ui, &url);
-                    if ui.add(primary("儲存", 88.0)).clicked() {
-                        self.save_config();
-                    }
-                });
+        let idle = !self.in_session() && self.checking_server.is_none();
+        row(ui, "伺服器網址", |ui| {
+            let width = (ui.available_width() - 120.0 - 12.0).clamp(160.0, 420.0);
+            let field = ui.add_enabled(
+                idle,
+                input(&mut self.server_input, "貼上 wss:// 開頭的網址")
+                    .id(egui::Id::unique("settings-server"))
+                    .desired_width(width),
+            );
+            english_only(ui, &field);
+            let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let label = if self.checking_server.is_some() {
+                "測試中…"
+            } else {
+                "連線並儲存"
+            };
+            let clicked = ui.add_enabled(idle, primary(label, 120.0)).clicked();
+            if clicked || (entered && idle) {
+                self.check_server();
             }
         });
-        note(
+        match &self.server_result {
+            Some(Ok(text)) => {
+                ui.label(RichText::new(text).color(CONNECTED));
+            }
+            Some(Err(text)) => {
+                ui.label(RichText::new(format!("沒有儲存：{text}")).color(DANGER));
+            }
+            None => {}
+        }
+        bullets(
             ui,
-            if self.config.lan_mode {
-                "兩台電腦需在同一個區域網路。"
-            } else {
-                "協調服務只交換連線資訊，畫面與操作資料走加密直連。"
-            },
+            &[
+                "連線時會先找同一個區域網路，找不到再自動透過伺服器跨網路連線。",
+                "只在同一個區域網路使用時，不需要填伺服器網址。",
+                "跨網路時，兩台電腦要填相同的網址；清空後儲存就會停用。",
+                "伺服器只幫兩台電腦找到彼此，畫面與操作資料走加密直連。",
+                "網址裡有金鑰，請只交給信任的人。",
+            ],
         );
-        if !idle {
-            locked_hint(ui);
+        if self.in_session() {
+            note(ui, "連線使用中，中斷後才能變更。");
         }
     }
 
     fn settings_security(&mut self, ui: &mut Ui) {
         settings_title(ui, "安全性");
         let configured = self.config.protected_password.is_some();
-        let before = (self.config.accept_confirmed, self.config.accept_password);
-        row(ui, "連線方式", |ui| {
-            let config = &mut self.config;
-            ui.checkbox(&mut config.accept_confirmed, "由這台電腦確認");
-            ui.checkbox(&mut config.accept_password, "輸入密碼");
-        });
-        let (confirmed, password) = (self.config.accept_confirmed, self.config.accept_password);
-        if (confirmed, password) != before {
-            self.save_config();
-        }
-        let problem = match (confirmed, password && configured) {
-            (true, true) => None,
-            (true, false) if password => Some("尚未設定密碼，別人只能等這台電腦確認後才能連線。"),
-            (true, false) => None,
-            (false, true) => None,
-            (false, false) => {
-                Some("目前沒有人能連線到這台電腦，請設定密碼或勾選「由這台電腦確認」。")
-            }
-        };
-        match problem {
-            Some(problem) => {
-                ui.label(RichText::new(problem).color(DANGER));
-            }
-            None => note(
-                ui,
-                "對方輸入 ID 後，這台電腦會詢問是否同意；知道密碼的人可以直接連線。",
-            ),
-        }
-        row(ui, "密碼狀態", |ui| {
+        row(ui, "永久密碼", |ui| {
             dot(ui, if configured { ONLINE } else { DANGER });
             ui.label(if configured {
-                RichText::new("已設定")
+                RichText::new("已設定，一直有效")
             } else {
                 RichText::new("尚未設定").color(DANGER)
             });
+            if configured && ui.add(secondary("移除密碼", 104.0)).clicked() {
+                match self.config.set_password(None) {
+                    Ok(()) => self.notice = "已移除密碼".to_owned(),
+                    Err(error) => self.notice = format!("移除密碼失敗：{error:#}"),
+                }
+            }
         });
-        row(ui, "新密碼", |ui| {
-            let field = ui.add(
-                input(&mut self.new_password, "至少 8 個字元")
-                    .id(egui::Id::unique("settings-new-password"))
-                    .password(!self.show_password)
-                    .desired_width(280.0),
-            );
-            english_only(ui, &field);
-        });
+        row(
+            ui,
+            if configured {
+                "更改密碼"
+            } else {
+                "設定密碼"
+            },
+            |ui| {
+                let field = ui.add(
+                    input(&mut self.new_password, "至少 8 個字元")
+                        .id(egui::Id::unique("settings-new-password"))
+                        .password(!self.show_password)
+                        .desired_width(280.0),
+                );
+                english_only(ui, &field);
+                ui.checkbox(&mut self.show_password, "顯示密碼");
+            },
+        );
         row(ui, "再次確認", |ui| {
             let field = ui.add(
                 input(&mut self.confirm_password, "再次輸入新密碼")
@@ -1224,83 +1129,17 @@ impl RemoteDeskApp {
                     .desired_width(280.0),
             );
             english_only(ui, &field);
-        });
-        row(ui, "", |ui| {
-            ui.checkbox(&mut self.show_password, "顯示密碼");
-            if ui.add(primary("設定密碼", 136.0)).clicked() {
+            if ui.add(primary("儲存密碼", 104.0)).clicked() {
                 self.store_password();
             }
-            if ui
-                .add_enabled(configured, secondary("停用密碼", 136.0))
-                .clicked()
-            {
-                match self.config.set_password(None) {
-                    Ok(()) => {
-                        self.new_password.clear();
-                        self.confirm_password.clear();
-                        self.notice = "已停用密碼".to_owned();
-                    }
-                    Err(error) => self.notice = format!("停用密碼失敗：{error:#}"),
-                }
-            }
         });
-        note(
+        bullets(
             ui,
-            if cfg!(windows) {
-                "密碼以 Windows DPAPI 加密。"
-            } else {
-                "密碼以目前使用者的本機金鑰加密。"
-            },
-        );
-        note(ui, "密碼可使用英文、數字及符號，大小寫和空白都會保留。");
-        ui.add_space(12.0);
-        row(ui, "電腦配備", |ui| {
-            let text = "讓連線進來的人看到這台電腦的配備";
-            if ui.checkbox(&mut self.config.share_specs, text).changed() {
-                self.save_config();
-            }
-            if ui.add(secondary("查看內容", 104.0)).clicked() {
-                self.computers.showing = Some(ShownSpecs {
-                    title: self.config.display_name.clone(),
-                    specs: Some((Specs::of_this_computer(), None)),
-                });
-            }
-        });
-        note(
-            ui,
-            "只在驗證通過後提供，不包含序號、使用者帳號和已安裝的軟體。",
-        );
-        if !cfg!(windows) {
-            return;
-        }
-        row(ui, "複製與貼上", |ui| {
-            let text = "連線時共用剪貼簿，可互相複製檔案和文字";
-            if ui
-                .checkbox(&mut self.config.share_clipboard, text)
-                .changed()
-            {
-                let enabled = self.config.share_clipboard;
-                self.share.enabled.store(enabled, Ordering::Relaxed);
-                self.save_config();
-            }
-        });
-        let enabled = self.can_take_over.load(Ordering::Relaxed);
-        let waiting = self.changing_take_over.is_some();
-        row(ui, "接手遠端桌面", |ui| {
-            dot(ui, if enabled { ONLINE } else { MUTED });
-            ui.label(if enabled { "已啟用" } else { "未啟用" });
-            let label = match (waiting, enabled) {
-                (true, _) => "請在 Windows 按「是」…",
-                (false, true) => "停用",
-                (false, false) => "啟用",
-            };
-            if ui.add_enabled(!waiting, secondary(label, 180.0)).clicked() {
-                self.change_take_over(!enabled);
-            }
-        });
-        note(
-            ui,
-            "啟用後，別人操控這台電腦時會自動中斷 Windows 遠端桌面，改在實體螢幕繼續；實體螢幕會保持未鎖定。需要系統管理員授權一次。",
+            &[
+                "對方輸入這台電腦的 ID 後，在這裡按「接受連線」就會直接連上。",
+                "設定密碼後，知道密碼的人也可以直接輸入密碼連線，兩種方式都能用。",
+                "密碼設定一次就永久有效，直到更改或移除；可用英文、數字和符號，會區分大小寫。",
+            ],
         );
     }
 
@@ -1329,63 +1168,25 @@ impl RemoteDeskApp {
             *lock(&self.host_media.settings) = settings;
             self.save_config();
         }
-        note(
+        bullets(
             ui,
-            "套用於別人連到這台電腦時。網路跟不上會自動降低流量；超過螢幕更新率的張數沒有作用。",
+            &[
+                "套用於別人連到這台電腦時。",
+                "網路跟不上會自動降低流量。",
+                "每秒張數超過螢幕更新率時沒有作用。",
+            ],
         );
     }
 
     pub(super) fn draw_session(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        bar(Panel::top("session-toolbar"), SURFACE, 8).show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.set_height(CONTROL_HEIGHT);
-                ui.spacing_mut().item_spacing.x = 8.0;
-                dot(ui, ONLINE);
-                ui.label(if self.controller_allow_control {
-                    "可操控"
-                } else {
-                    "僅觀看"
-                });
-                let (size, fps) = {
-                    let mut screen = lock(&self.viewer.screen);
-                    (screen.size, screen.frames_per_second())
-                };
-                if size.1 > 0 {
-                    ui.label(RichText::new(format!("{}p · {fps} 張/秒", size.1)).color(MUTED));
-                }
-                if let Some(rtt) = self.relay_rtt_ms {
-                    let label = ui.label(RichText::new(format!("{rtt} ms")).color(MUTED));
-                    if let Some(peer) = &self.direct_peer {
-                        label.on_hover_text(format!("P2P 加密直連 · {peer} · 未使用中繼"));
-                    }
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.add(danger("中斷", 104.0)).clicked() {
-                        self.stop_controller();
-                    }
-                    let label = if self.fullscreen {
-                        "離開全螢幕"
-                    } else {
-                        "全螢幕"
-                    };
-                    if ui.add(secondary(label, 104.0)).clicked() {
-                        self.fullscreen = !self.fullscreen;
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
-                    }
-                    let label = if self.actual_size {
-                        "符合視窗"
-                    } else {
-                        "實際尺寸"
-                    };
-                    if ui.add(secondary(label, 104.0)).clicked() {
-                        self.actual_size = !self.actual_size;
-                    }
-                    if ui.add(secondary("電腦配備", 104.0)).clicked() {
-                        self.show_specs(&self.controller_target.clone());
-                    }
-                });
-            });
-        });
+        self.session_bar = None;
+        if !self.fullscreen {
+            Panel::top("session-bar")
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(Frame::new().fill(SESSION_BAR))
+                .show(ui, |ui| self.draw_session_bar(ui, ctx));
+        }
         let blocked = lock(&self.viewer.screen).blocked;
         if blocked {
             bar(Panel::top("session-blocked"), RAISED, 10).show(ui, |ui| {
@@ -1398,9 +1199,176 @@ impl RemoteDeskApp {
         }
         self.remote_rect = None;
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(BACKGROUND))
-            .show(ui, |ui| self.draw_remote_screen(ui, ctx));
+            .frame(Frame::new().fill(Color32::BLACK))
+            .show(ui, |ui| {
+                let area = ui.max_rect();
+                self.draw_remote_screen(ui, ctx);
+                self.draw_traffic(ui, area);
+            });
+        if self.fullscreen {
+            self.draw_floating_bar(ctx);
+        }
         self.forward_controller_input(ctx);
+    }
+
+    /// One slim line above the picture: which computer it is, and its controls.
+    fn draw_session_bar(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let height = 36.0;
+        ui.horizontal(|ui| {
+            ui.set_height(height);
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let id = group_id(&self.controller_target);
+            let name = self.computer_name(&self.controller_target);
+            let title = name.map_or(id.clone(), |name| format!("{name}　{id}"));
+            let text = egui::FontId::proportional(14.0);
+            let galley = ui
+                .painter()
+                .layout_no_wrap(title, text, Color32::from_gray(235));
+            let size = vec2(galley.size().x + 72.0, height);
+            let (tab, _) = ui.allocate_exact_size(size, Sense::hover());
+            ui.painter().rect_filled(tab, 0.0, SESSION_TAB);
+            ui.painter()
+                .circle_filled(tab.left_center() + vec2(16.0, 0.0), 4.0, ONLINE);
+            let start = tab.left_center() + vec2(28.0, -galley.size().y / 2.0);
+            ui.painter().galley(start, galley, Color32::WHITE);
+            let close =
+                Rect::from_center_size(tab.right_center() - vec2(20.0, 0.0), vec2(26.0, 26.0));
+            if bar_button(ui, close, Icon::Close, false, "中斷連線").clicked() {
+                self.stop_controller();
+            }
+            if !self.controller_allow_control {
+                ui.add_space(12.0);
+                ui.label(RichText::new("僅觀看").color(Color32::from_gray(180)));
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(8.0);
+                let on = self.fullscreen;
+                let hint = if on { "離開全螢幕" } else { "全螢幕" };
+                if bar_icon(ui, Icon::Fullscreen, on, hint).clicked() {
+                    self.set_fullscreen(ctx, !on);
+                }
+                let on = self.actual_size;
+                let hint = if on {
+                    "符合視窗大小"
+                } else {
+                    "實際尺寸"
+                };
+                if bar_icon(ui, Icon::ActualSize, on, hint).clicked() {
+                    self.actual_size = !on;
+                }
+                let on = self.show_traffic;
+                let hint = if on {
+                    "隱藏傳輸數據"
+                } else {
+                    "顯示傳輸數據"
+                };
+                if bar_icon(ui, Icon::Traffic, on, hint).clicked() {
+                    self.show_traffic = !on;
+                }
+                if bar_icon(ui, Icon::Computer, false, "電腦配備").clicked() {
+                    self.show_specs(&self.controller_target.clone());
+                }
+            });
+        });
+    }
+
+    /// In fullscreen the picture has all of the space. The bar comes when the
+    /// pointer touches the upper edge, and at first to show that it is there.
+    fn draw_floating_bar(&mut self, ctx: &egui::Context) {
+        let screen = ctx.content_rect();
+        let width = 620.0f32.min(screen.width());
+        let place = Rect::from_min_size(
+            pos2(screen.center().x - width / 2.0, screen.top()),
+            vec2(width, 36.0),
+        );
+        let new = self
+            .fullscreen_since
+            .is_some_and(|since| since.elapsed() < Duration::from_secs(3));
+        let pointer = ctx.input(|input| input.pointer.hover_pos());
+        let near = pointer.is_some_and(|pointer| {
+            let height = if self.bar_shown { 44.0 } else { 3.0 };
+            place.x_range().contains(pointer.x) && pointer.y < screen.top() + height
+        });
+        self.bar_shown = new || near;
+        if !self.bar_shown {
+            return;
+        }
+        self.session_bar = Some(place);
+        ctx.request_repaint_after(Duration::from_millis(500));
+        egui::Area::new(egui::Id::unique("session-floating-bar"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(place.min)
+            .show(ctx, |ui| {
+                ui.set_width(width);
+                Frame::new()
+                    .fill(SESSION_BAR)
+                    .corner_radius(CornerRadius {
+                        nw: 0,
+                        ne: 0,
+                        sw: 8,
+                        se: 8,
+                    })
+                    .show(ui, |ui| self.draw_session_bar(ui, ctx));
+            });
+    }
+
+    /// How fast the session is. In the black beside or below the picture if it
+    /// fits there, or else in the lower right corner above the taskbar of the
+    /// other computer. Only drawn, so clicks go through.
+    fn draw_traffic(&mut self, ui: &Ui, area: Rect) {
+        let received = self.viewer.received.load(Ordering::Relaxed);
+        self.traffic
+            .update(received, super::media::SENT.load(Ordering::Relaxed));
+        let (size, fps, video) = {
+            let mut screen = lock(&self.viewer.screen);
+            (screen.size, screen.frames_per_second(), screen.video)
+        };
+        if !self.show_traffic || size.1 == 0 {
+            return;
+        }
+        let (down, up) = self.traffic.rates;
+        let mut lines = vec![
+            format!("接收 {}", bit_rate(down)),
+            format!("傳送 {}", bit_rate(up)),
+            format!("{}p　{fps} 張/秒", size.1),
+        ];
+        let way = match self.controller_lan {
+            Some(true) => "區域網路",
+            _ => "跨網路",
+        };
+        lines.push(match self.relay_rtt_ms {
+            Some(delay) => format!("{way}　延遲 {delay} ms"),
+            None => way.to_owned(),
+        });
+        if !video {
+            lines.push("相容模式".to_owned());
+        }
+        let font = egui::FontId::proportional(13.0);
+        let galley =
+            ui.painter()
+                .layout_no_wrap(lines.join("\n"), font, Color32::from_white_alpha(235));
+        let size = galley.size() + vec2(20.0, 14.0);
+        let picture = self.remote_rect.unwrap_or(area);
+        let gap = 12.0;
+        let beside = area.right() - picture.right() >= size.x + gap;
+        let below = area.bottom() - picture.bottom() >= size.y + gap;
+        let taskbar = if beside || below {
+            0.0
+        } else {
+            (area.bottom() - picture.bottom()).max(0.0) + picture.height() * 0.05
+        };
+        let right = if beside || below {
+            area.right()
+        } else {
+            picture.right().min(area.right())
+        };
+        let corner = pos2(right - gap, area.bottom() - gap - taskbar);
+        let rect = Rect::from_min_size(corner - size, size);
+        ui.painter()
+            .rect_filled(rect, 6.0, Color32::from_black_alpha(130));
+        ui.painter()
+            .galley(rect.min + vec2(10.0, 7.0), galley, Color32::WHITE);
+        ui.ctx().request_repaint_after(Duration::from_secs(1));
     }
 
     fn draw_remote_screen(&mut self, ui: &mut Ui, ctx: &egui::Context) {
@@ -1427,13 +1395,14 @@ impl RemoteDeskApp {
             let slow = self
                 .controller_started_at
                 .is_some_and(|start| start.elapsed() > Duration::from_secs(5));
-            let text = if slow {
-                "還沒收到對方的畫面，請確認對方電腦沒有鎖定。"
-            } else {
-                "等待安全畫面串流…"
+            let note = lock(&self.viewer.screen).note.clone();
+            let text = match (slow, note.is_empty()) {
+                (false, _) => "等待安全畫面串流…".to_owned(),
+                (true, true) => "還沒收到對方的畫面，請確認對方電腦沒有鎖定。".to_owned(),
+                (true, false) => format!("還沒收到對方的畫面。對方回報：{note}"),
             };
             ui.centered_and_justified(|ui| {
-                ui.label(RichText::new(text).color(MUTED));
+                ui.label(RichText::new(text).color(Color32::from_gray(200)));
             });
             return;
         }
@@ -1448,7 +1417,9 @@ impl RemoteDeskApp {
             (available.x / desktop.x).min(available.y / desktop.y)
         };
         let size = desktop * scale;
-        egui::ScrollArea::both()
+        // Neither the picture nor a sharp edge of it may fade.
+        ui.spacing_mut().scroll.fade.strength = 0.0;
+        egui::ScrollArea::new([self.actual_size; 2])
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 // Center the picture when it is smaller than the window.
@@ -1520,149 +1491,6 @@ impl RemoteDeskApp {
         ui.painter()
             .image(texture.id(), rect, whole, Color32::WHITE);
     }
-
-    fn draw_login(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        let width = 420.0;
-        let left = ((ui.available_width() - width) / 2.0).max(0.0);
-        ui.add_space(((ui.available_height() - 560.0) / 2.0).max(0.0));
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.add_space(left);
-            ui.vertical(|ui| {
-                ui.set_width(width);
-                ui.vertical_centered(|ui| {
-                    logo(ui, 44.0);
-                    ui.label(RichText::new("Open-MyDesk").size(26.0).strong());
-                });
-                ui.add_space(8.0);
-                card().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    self.login_form(ui, ctx);
-                });
-            });
-        });
-    }
-
-    fn login_form(&mut self, ui: &mut Ui, ctx: &egui::Context) {
-        let full = ui.available_width();
-        let busy = self.login.pending.is_some();
-        ui.label(
-            RichText::new(if self.login.register {
-                "建立帳號"
-            } else {
-                "登入"
-            })
-            .size(19.0)
-            .strong(),
-        );
-        ui.add_enabled_ui(!busy, |ui| {
-            let email = ui.add(input(&mut self.login.email, "電子郵件").desired_width(full));
-            english_only(ui, &email);
-            let password = ui.add(
-                input(&mut self.login.password, "密碼")
-                    .password(true)
-                    .desired_width(full),
-            );
-            english_only(ui, &password);
-            if self.login.register {
-                let again = ui.add(
-                    input(
-                        &mut self.login.confirmation,
-                        "再次輸入密碼（至少 8 個字元）",
-                    )
-                    .password(true)
-                    .desired_width(full),
-                );
-                english_only(ui, &again);
-            }
-            let ready = self.login.settings.email_ready();
-            let label = if self.login.register {
-                "建立帳號並開始"
-            } else {
-                "登入"
-            };
-            let submit = ui.add_enabled(ready, primary(label, full)).clicked();
-            let entered = password.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if submit || (ready && entered) {
-                self.begin_login(false, false, ctx);
-            }
-            if ui
-                .add_enabled(
-                    self.login.settings.google_ready(),
-                    secondary("使用 Google 帳號繼續", full),
-                )
-                .clicked()
-            {
-                self.begin_login(true, false, ctx);
-            }
-            ui.horizontal(|ui| {
-                if ui
-                    .link(if self.login.register {
-                        "已有帳號？登入"
-                    } else {
-                        "還沒有帳號？立即註冊"
-                    })
-                    .clicked()
-                {
-                    self.login.register = !self.login.register;
-                    self.login.password.clear();
-                    self.login.confirmation.clear();
-                    self.login.message.clear();
-                }
-                if !self.login.register {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.add_enabled(ready, egui::Link::new("忘記密碼")).clicked() {
-                            self.begin_login(false, true, ctx);
-                        }
-                    });
-                }
-            });
-        });
-        if busy {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                if ui.add(secondary("取消登入", 104.0)).clicked() {
-                    self.login.cancel.store(true, Ordering::Relaxed);
-                    self.login.pending = None;
-                    self.login.message.clear();
-                }
-            });
-        }
-        if !self.login.message.is_empty() {
-            ui.label(&self.login.message);
-        }
-        if !self.login.settings.email_ready() || !self.login.settings.google_ready() {
-            note(
-                ui,
-                "帳號服務尚未完成設定，可先不登入直接使用。啟用方式請見 docs/AUTH_SETUP.md。",
-            );
-        }
-        ui.separator();
-        let guest_label = if self.config.lan_mode {
-            "不登入，使用區網連線"
-        } else {
-            "不登入，使用現有 P2P 設定"
-        };
-        if ui
-            .add_enabled(!busy, secondary(guest_label, full))
-            .clicked()
-        {
-            // Respect an existing relay configuration; guest mode only
-            // changes the account gate, never the user's network settings.
-            self.login.guest = true;
-            self.config.guest = true;
-            self.save_config();
-            self.start_host();
-        }
-    }
-}
-
-fn page_panel() -> egui::CentralPanel {
-    egui::CentralPanel::default().frame(
-        Frame::new()
-            .fill(BACKGROUND)
-            .inner_margin(Margin::same(PAGE_MARGIN)),
-    )
 }
 
 fn bar(panel: Panel, fill: Color32, vertical: i8) -> Panel {
@@ -1678,10 +1506,44 @@ fn card() -> Frame {
         .fill(SURFACE)
         .stroke(Stroke::new(1.0, BORDER))
         .corner_radius(8)
+        .shadow(SHADOW)
         .inner_margin(20.0)
 }
 
+/// The bars beside and above a page lie over it.
+fn edge_shadows(ui: &Ui, page: Rect) {
+    let (dark, clear) = (Color32::from_black_alpha(20), Color32::TRANSPARENT);
+    let depth = 10.0;
+    let beside = Rect::from_min_size(page.min, vec2(depth, page.height()));
+    let above = Rect::from_min_size(page.min, vec2(page.width(), depth));
+    for (rect, colors) in [
+        (beside, [dark, clear, dark, clear]),
+        (above, [dark, dark, clear, clear]),
+    ] {
+        ui.painter().add(gradient(rect, colors));
+    }
+}
+
+/// The colors are those of the corners: top left, top right, and the bottom.
+fn gradient(rect: Rect, colors: [Color32; 4]) -> egui::Mesh {
+    let mut mesh = egui::Mesh::default();
+    let corners = [
+        rect.left_top(),
+        rect.right_top(),
+        rect.left_bottom(),
+        rect.right_bottom(),
+    ];
+    for (corner, color) in corners.into_iter().zip(colors) {
+        mesh.colored_vertex(corner, color);
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(1, 2, 3);
+    mesh
+}
+
 fn paint_card(ui: &Ui, rect: Rect) {
+    ui.painter()
+        .add(SHADOW.as_shape(rect, CornerRadius::same(8)));
     ui.painter().rect(
         rect,
         CornerRadius::same(8),
@@ -1711,7 +1573,7 @@ fn draw_record(ui: &mut Ui, record: &Record) {
             (format!("已連線 {length}"), TEXT)
         }
         Outcome::Rejected => ("未獲同意".to_owned(), DANGER),
-        Outcome::Wrong => ("密碼或驗證碼錯誤".to_owned(), DANGER),
+        Outcome::Wrong => ("密碼錯誤".to_owned(), DANGER),
         Outcome::Cancelled => ("未完成".to_owned(), MUTED),
         Outcome::Failed => ("連線失敗".to_owned(), DANGER),
     };
@@ -1820,6 +1682,25 @@ fn bottom_row(ui: &mut Ui, contents: impl FnOnce(&mut Ui, f32)) {
     });
 }
 
+/// Something that is still to be switched on. Returns whether it was clicked.
+fn offer_row(ui: &mut Ui, text: &str, button: &str, enabled: bool) -> bool {
+    ui.add_space(12.0);
+    let rect = equal_row(ui, 1, 64.0)[0];
+    paint_card(ui, rect);
+    let mut line = ui.new_child(
+        UiBuilder::new()
+            .max_rect(rect.shrink2(vec2(20.0, 12.0)))
+            .layout(Layout::right_to_left(Align::Center)),
+    );
+    let clicked = line
+        .add_enabled(enabled, secondary(button, 136.0))
+        .clicked();
+    line.with_layout(Layout::left_to_right(Align::Center), |ui| {
+        ui.add(egui::Label::new(text).truncate());
+    });
+    clicked
+}
+
 fn section_header(ui: &mut Ui, title: &str, actions: impl FnOnce(&mut Ui)) {
     ui.horizontal(|ui| {
         ui.set_height(CONTROL_HEIGHT);
@@ -1874,8 +1755,22 @@ fn note(ui: &mut Ui, text: &str) {
     ui.label(RichText::new(text).small().color(MUTED));
 }
 
-fn locked_hint(ui: &mut Ui) {
-    note(ui, "反灰的項目需先暫停遠端存取，並中斷遠端連線後才能變更。");
+/// Explanations below the settings, one under the other.
+fn bullets(ui: &mut Ui, items: &[&str]) {
+    ui.add_space(6.0);
+    for item in items {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            // Further lines of an item stay beside its dot.
+            let (mark, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
+            ui.painter().circle_filled(
+                pos2(mark.left() + 5.0, mark.center().y),
+                2.5,
+                Color32::from_rgb(120, 160, 20),
+            );
+            ui.add(egui::Label::new(RichText::new(*item).size(14.0).color(MUTED)).wrap());
+        });
+    }
 }
 
 fn input<'a>(text: &'a mut String, hint: &'static str) -> TextEdit<'a> {
@@ -1926,23 +1821,79 @@ fn centered<'a>(label: RichText) -> Button<'a> {
     Button::new((egui::Atom::grow(), label, egui::Atom::grow()))
 }
 
-fn tab(ui: &mut Ui, label: &str, selected: bool) -> bool {
-    let color = if selected { TEXT } else { MUTED };
-    let font = egui::FontId::proportional(15.0);
-    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, color);
-    let size = vec2(galley.size().x + 32.0, 48.0);
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    describe_tab(&response, label, selected);
-    if selected || response.hovered() {
-        ui.painter().rect_filled(rect, 0.0, SURFACE);
+#[derive(Clone, Copy)]
+enum Icon {
+    Close,
+    Fullscreen,
+    ActualSize,
+    Traffic,
+    Computer,
+}
+
+/// A button of the session bar, in the next place.
+fn bar_icon(ui: &mut Ui, icon: Icon, on: bool, hint: &str) -> egui::Response {
+    let (rect, _) = ui.allocate_exact_size(vec2(38.0, 30.0), Sense::hover());
+    bar_button(ui, rect, icon, on, hint)
+}
+
+fn bar_button(ui: &mut Ui, rect: Rect, icon: Icon, on: bool, hint: &str) -> egui::Response {
+    let id = ui.scope_id().with(("bar-button", icon as u8));
+    let response = ui.interact(rect, id, Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, hint));
+    let painter = ui.painter();
+    if response.hovered() || response.has_focus() {
+        let fill = match icon {
+            Icon::Close => Color32::from_rgb(200, 50, 60),
+            _ => Color32::from_gray(75),
+        };
+        painter.rect_filled(rect, 4.0, fill);
     }
-    if selected {
-        let underline = Rect::from_min_max(pos2(rect.left(), rect.bottom() - 2.0), rect.max);
-        ui.painter().rect_filled(underline, 0.0, ACCENT_TEXT);
+    let color = if on { ACCENT } else { Color32::from_gray(225) };
+    let stroke = Stroke::new(1.6, color);
+    let center = rect.center();
+    match icon {
+        Icon::Close => {
+            for (from, to) in [((-5.0, -5.0), (5.0, 5.0)), ((-5.0, 5.0), (5.0, -5.0))] {
+                let points = [center + from.into(), center + to.into()];
+                painter.line_segment(points, stroke);
+            }
+        }
+        Icon::Fullscreen => {
+            for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let corner = center + vec2(8.0 * x, 6.0 * y);
+                painter.line_segment([corner, corner - vec2(5.0 * x, 0.0)], stroke);
+                painter.line_segment([corner, corner - vec2(0.0, 4.0 * y)], stroke);
+            }
+        }
+        Icon::ActualSize => {
+            let font = bold(ui.ctx(), 13.0);
+            painter.text(center, egui::Align2::CENTER_CENTER, "1:1", font, color);
+        }
+        Icon::Traffic => {
+            for (x, height) in [(-6.0, 5.0), (0.0, 9.0), (6.0, 13.0)] {
+                let foot = center + vec2(x, 6.5);
+                let stroke = Stroke::new(3.0, color);
+                painter.line_segment([foot, foot - vec2(0.0, height)], stroke);
+            }
+        }
+        Icon::Computer => {
+            let screen = Rect::from_center_size(center - vec2(0.0, 2.0), vec2(17.0, 11.0));
+            painter.rect_stroke(screen, 1.5, stroke, egui::StrokeKind::Middle);
+            let foot = center.y + 7.0;
+            painter.hline(center.x - 5.0..=center.x + 5.0, foot, stroke);
+        }
     }
-    ui.painter()
-        .galley(rect.center() - galley.size() / 2.0, galley, color);
-    response.clicked()
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(hint)
+}
+
+fn bit_rate(bits: f64) -> String {
+    if bits >= 1e6 {
+        format!("{:.1} Mbps", bits / 1e6)
+    } else {
+        format!("{:.0} Kbps", bits / 1e3)
+    }
 }
 
 fn settings_tab(ui: &mut Ui, label: &str, selected: bool) -> bool {

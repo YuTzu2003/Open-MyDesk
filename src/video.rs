@@ -14,6 +14,8 @@ const MAX_MACROBLOCKS_PER_SECOND: u64 = 2_073_600;
 const MAX_WIDTH: u32 = 4096;
 /// A still picture is sent a few more times so that it sharpens after motion.
 const REFINE_FRAMES: u32 = 12;
+/// How long a new encoder may take for its first picture.
+const PATIENCE: Duration = Duration::from_millis(1500);
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct VideoSettings {
@@ -77,6 +79,17 @@ pub struct Capture {
     pub shape: Option<CursorShape>,
     /// Time spent producing the frame, without waiting for the screen.
     pub work: Duration,
+}
+
+/// Marks an error as that of the encoder, which another one may not have, as
+/// opposed to a screen that changed or went away.
+#[derive(Debug)]
+pub struct BrokenEncoder;
+
+impl std::fmt::Display for BrokenEncoder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("編碼器無法使用")
+    }
 }
 
 pub struct EncodedFrame {

@@ -68,7 +68,14 @@ pub fn spawn(session_id: String, host: bool, events: mpsc::Sender<Event>) -> Dir
     let task = tokio::spawn(async move {
         // Unit tests use real QUIC sockets on loopback, never external STUN.
         if let Err(error) = run(&session_id, host, peer_rx, rx, &events, !cfg!(test)).await {
-            let _ = events.send(Event { session_id, kind: EventKind::Failed(format!("P2P 直連失敗：{error:#}。未使用中繼；請確認 UDP 防火牆、NAT 或改用同一區網。")) }).await;
+            let _ = events
+                .send(Event {
+                    session_id,
+                    kind: EventKind::Failed(format!(
+                        "連線失敗：兩台電腦的網路無法直接連通（{error:#}）。可以換一個網路再試。"
+                    )),
+                })
+                .await;
         }
     });
     DirectSession {

@@ -555,6 +555,7 @@ fn connect_to_host(
             controller_name,
             unattended,
             address: None,
+            target: None,
         },
     );
     let timeout_state = state.clone();

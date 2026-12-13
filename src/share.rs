@@ -38,6 +38,12 @@ const DATA: u8 = 20;
 const REFUSED: u8 = 21;
 const ABOUT: u8 = 22;
 const MAX_ABOUT: usize = 32 * 1024;
+/// How the host sends its screen, and why not better.
+const NOTE: u8 = 23;
+/// The viewer cannot show the video it gets.
+pub const NO_PICTURE: u8 = 24;
+/// The desktop background of the host, as JPEG.
+const WALLPAPER: u8 = 25;
 
 const MAX_TEXT: usize = 2 * 1024 * 1024;
 const MAX_FILES: usize = 5000;
@@ -128,6 +134,25 @@ pub fn about_message(about: &About) -> Vec<u8> {
     let mut message = vec![ABOUT];
     message.extend(serde_json::to_vec(about).unwrap_or_default());
     message
+}
+
+pub fn note_message(text: &str) -> Vec<u8> {
+    [&[NOTE], text.as_bytes()].concat()
+}
+
+pub fn parse_note(message: &[u8]) -> Option<String> {
+    let (kind, text) = message.split_first()?;
+    let text = std::str::from_utf8(text).ok().filter(|_| *kind == NOTE)?;
+    Some(text.chars().filter(|c| !c.is_control()).take(400).collect())
+}
+
+pub fn wallpaper_message(jpeg: &[u8]) -> Vec<u8> {
+    [&[WALLPAPER], jpeg].concat()
+}
+
+pub fn parse_wallpaper(message: &[u8]) -> Option<Vec<u8>> {
+    let (kind, jpeg) = message.split_first()?;
+    (*kind == WALLPAPER && crate::wallpaper::acceptable(jpeg)).then(|| jpeg.to_vec())
 }
 
 pub fn parse_about(message: &[u8]) -> Option<About> {

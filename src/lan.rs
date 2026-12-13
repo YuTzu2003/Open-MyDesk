@@ -4,7 +4,7 @@ use std::{
     collections::HashMap,
     net::SocketAddr,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc as std_mpsc,
     },
@@ -29,6 +29,14 @@ use crate::{
 const PORT: u16 = 21119;
 const DISCOVERY_PORT: u16 = 21118;
 const MAX_PEERS: usize = 4;
+
+pub type Ids = Arc<Mutex<Vec<String>>>;
+
+fn known(ids: &Ids, id: &str) -> bool {
+    let ids = ids.lock().unwrap_or_else(|p| p.into_inner());
+    ids.iter().any(|known| known == id)
+}
+
 const PREFIX: &str = "REMOTEDESK-DISCOVER-1 ";
 
 pub fn spawn_status_probe(ids: Vec<String>) -> ClientHandle {
@@ -53,8 +61,7 @@ pub fn spawn_status_probe(ids: Vec<String>) -> ClientHandle {
                             }
                         },
                         command = commands.recv() => if matches!(command, Some(Outbound::Stop) | None) { return Ok(()); },
-                        packet = socket.recv_from(&mut buf) => {
-                            let (n,_) = packet?;
+                        (n, _) = receive(&socket, &mut buf) => {
                             if let Ok(response) = std::str::from_utf8(&buf[..n]) {
                                 for id in &ids {
                                     if response == format!("{PREFIX}{id} {PORT}") { online.insert(id.clone(), false); }
@@ -86,7 +93,8 @@ pub fn spawn_status_probe(ids: Vec<String>) -> ClientHandle {
     }
 }
 
-pub fn spawn_host(device_id: String) -> ClientHandle {
+/// Answers to all of `ids`, which may change meanwhile.
+pub fn spawn_host(ids: Ids) -> ClientHandle {
     let (out_tx, out_rx) = mpsc::unbounded_channel();
     let (event_tx, event_rx) = std_mpsc::channel();
     thread::spawn(move || {
@@ -95,7 +103,7 @@ pub fn spawn_host(device_id: String) -> ClientHandle {
             .build();
         match rt {
             Ok(rt) => {
-                if let Err(error) = rt.block_on(host_loop(device_id, out_rx, event_tx.clone())) {
+                if let Err(error) = rt.block_on(host_loop(ids, out_rx, event_tx.clone())) {
                     let _ = event_tx.send(NetEvent::Status(format!("區網服務啟動失敗：{error:#}")));
                 }
             }
@@ -112,7 +120,7 @@ pub fn spawn_host(device_id: String) -> ClientHandle {
 }
 
 async fn host_loop(
-    device_id: String,
+    ids: Ids,
     mut outbound: mpsc::UnboundedReceiver<Outbound>,
     events: std_mpsc::Sender<NetEvent>,
 ) -> Result<()> {
@@ -125,24 +133,22 @@ async fn host_loop(
     let _ = events.send(NetEvent::Status("區網在線，等待連線".into()));
     let busy = Arc::new(AtomicBool::new(false));
     let discovery_busy = busy.clone();
-    let discovery_id = device_id.clone();
+    let discovery_ids = ids.clone();
     let mut discovery_tasks = tokio::task::JoinSet::new();
     discovery_tasks.spawn(async move {
         let mut buf = [0u8; 512];
         loop {
-            let (n, sender) = discovery.recv_from(&mut buf).await?;
+            let (n, sender) = receive(&discovery, &mut buf).await;
             if let Ok(query) = std::str::from_utf8(&buf[..n]) {
-                if query == format!("{PREFIX}{discovery_id}") {
+                let asked = query.strip_prefix(PREFIX);
+                if let Some(id) = asked.filter(|id| known(&discovery_ids, id)) {
                     let suffix = if discovery_busy.load(Ordering::Relaxed) {
                         " BUSY"
                     } else {
                         ""
                     };
                     let _ = discovery
-                        .send_to(
-                            format!("{PREFIX}{discovery_id} {PORT}{suffix}").as_bytes(),
-                            sender,
-                        )
+                        .send_to(format!("{PREFIX}{id} {PORT}{suffix}").as_bytes(), sender)
                         .await;
                 }
             }
@@ -203,11 +209,11 @@ async fn host_loop(
                 let (to_peer, commands) = mpsc::unbounded_channel();
                 peers.insert(session_id.clone(), to_peer);
                 busy.store(true, Ordering::Relaxed);
-                let (device_id, events) = (device_id.clone(), events.clone());
+                let (ids, events) = (ids.clone(), events.clone());
                 tasks.spawn(async move {
                     let accepting = tokio::time::timeout(Duration::from_secs(5), accept_async(stream));
                     if let Ok(Ok(socket)) = accepting.await {
-                        if let Err(error) = serve_peer(socket, &session_id, &device_id, commands, &events).await {
+                        if let Err(error) = serve_peer(socket, &session_id, &ids, commands, &events).await {
                             tracing::info!("LAN peer ended: {error:#}");
                         }
                     }
@@ -221,7 +227,7 @@ async fn host_loop(
 async fn serve_peer(
     socket: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
     session_id: &str,
-    device_id: &str,
+    ids: &Ids,
     mut outbound: mpsc::UnboundedReceiver<Outbound>,
     events: &std_mpsc::Sender<NetEvent>,
 ) -> Result<()> {
@@ -240,7 +246,7 @@ async fn serve_peer(
     else {
         return Ok(());
     };
-    if target_device_id != device_id || protocol_version != PROTOCOL_VERSION {
+    if !known(ids, &target_device_id) || protocol_version != PROTOCOL_VERSION {
         return Ok(());
     }
     let session_id = session_id.to_owned();
@@ -256,6 +262,7 @@ async fn serve_peer(
         controller_name,
         unattended,
         address,
+        target: Some(target_device_id),
     }));
     let mut allowed = false;
     loop {
@@ -319,19 +326,29 @@ where
     Ok(())
 }
 
+/// Windows reports here that some device could not be reached by an earlier
+/// packet, which must not end the search for the others.
+async fn receive(socket: &UdpSocket, buffer: &mut [u8]) -> (usize, SocketAddr) {
+    loop {
+        match socket.recv_from(buffer).await {
+            Ok(received) => return received,
+            Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+        }
+    }
+}
+
 pub async fn discover(device_id: &str) -> Result<SocketAddr> {
     let socket = UdpSocket::bind("0.0.0.0:0").await?;
     socket.set_broadcast(true)?;
     let query = format!("{PREFIX}{device_id}");
     let mut buf = [0u8; 512];
     let expected = format!("{PREFIX}{device_id} {PORT}");
-    let found = tokio::time::timeout(Duration::from_secs(5), async {
-        let mut retry = tokio::time::interval(Duration::from_millis(700));
+    let found = tokio::time::timeout(Duration::from_millis(1500), async {
+        let mut retry = tokio::time::interval(Duration::from_millis(300));
         loop {
             tokio::select! {
                 _ = retry.tick() => { socket.send_to(query.as_bytes(), ("255.255.255.255", DISCOVERY_PORT)).await?; }
-                packet = socket.recv_from(&mut buf) => {
-                    let (n, peer) = packet?;
+                (n, peer) = receive(&socket, &mut buf) => {
                     // Whoever is using it makes way once we are verified.
                     let busy = format!("{expected} BUSY");
                     if buf[..n] == *expected.as_bytes() || buf[..n] == *busy.as_bytes() {
@@ -342,7 +359,7 @@ pub async fn discover(device_id: &str) -> Result<SocketAddr> {
         }
     })
     .await
-    .context("找不到區網裝置，請確認同一網段與防火牆設定")??;
+    .context("區域網路找不到這台電腦")??;
     Ok(found)
 }
 
@@ -354,7 +371,8 @@ mod tests {
     #[tokio::test]
     async fn lan_discovery_and_approval_flow() {
         let id = "ABCDEF123456".to_owned();
-        let host = spawn_host(id.clone());
+        let ids = vec!["OTHERID12345".to_owned(), id.clone()];
+        let host = spawn_host(Arc::new(Mutex::new(ids)));
         let status = host.events.recv_timeout(Duration::from_secs(3)).unwrap();
         assert!(
             matches!(status, NetEvent::Status(ref s) if s.contains("區網在線")),
@@ -443,15 +461,23 @@ mod tests {
             format!("{PREFIX}ABCDEF123456 {PORT} BUSY").as_bytes()
         );
         // The next controller gets its own session in the meantime.
-        let next = crate::client::spawn_lan_controller("ABCDEF123456".into(), "next".into(), false);
+        let next = crate::client::spawn_controller(
+            true,
+            None,
+            "ABCDEF123456".into(),
+            "next".into(),
+            false,
+        );
         let second = loop {
             match host.events.recv_timeout(Duration::from_secs(5)).unwrap() {
                 NetEvent::Server(ServerMessage::SessionOffer {
                     session_id,
                     address,
+                    target,
                     ..
                 }) => {
                     assert!(address.is_some());
+                    assert_eq!(target.as_deref(), Some("ABCDEF123456"));
                     break session_id;
                 }
                 _ => continue,

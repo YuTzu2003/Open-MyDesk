@@ -23,6 +23,7 @@ node_modules/
 open-mydesk-data/
 remotedesk-data/
 remotedesk-portable-data/
+signaling-data/
 *.sqlite
 *.sqlite3
 *.sqlite3-shm
@@ -35,17 +36,13 @@ open-mydesk-diagnostics.jsonl
 *.log
 *.dmp
 
-# 個人設定與金鑰（只上傳 *.example.json 範本）
-/auth-config.json
-/network-config.json
+# 個人設定與金鑰
+/server-url.txt
 .env
 .env.*
 !.env.example
 *.local.json
 credentials.json
-client_secret*.json
-firebase-adminsdk*.json
-google-services.json
 *.pem
 *.key
 *.pfx

@@ -119,17 +119,21 @@ pub struct ScreenEncoder {
     has_picture: bool,
     frame_index: u64,
     last_frame: Option<Instant>,
+    created: Instant,
+    fed_since: Option<Instant>,
+    delivered: bool,
 }
 
 impl ScreenEncoder {
-    pub fn new(settings: VideoSettings) -> Result<Self> {
+    /// `avoid` names encoders that turned out not to work here.
+    pub fn new(settings: VideoSettings, avoid: &[String]) -> Result<Self> {
         start_media()?;
         let (adapter, output) = primary_output()?;
         let (device, context) = create_device(Some(&adapter))?;
         let (desktop, origin) = desktop_area(&output)?;
         let format = VideoFormat::choose(desktop, settings);
         let converter = Converter::new(&device, &context, desktop, format)?;
-        let encoder = Encoder::new(&device, &context, format)?;
+        let encoder = Encoder::new(&adapter, &device, &context, format, avoid)?;
         let mut this = Self {
             settings,
             format,
@@ -145,6 +149,9 @@ impl ScreenEncoder {
             has_picture: false,
             frame_index: 0,
             last_frame: None,
+            created: Instant::now(),
+            fed_since: None,
+            delivered: false,
         };
         this.duplicate()?;
         Ok(this)
@@ -156,6 +163,11 @@ impl ScreenEncoder {
 
     pub fn desktop(&self) -> (u32, u32) {
         self.desktop
+    }
+
+    /// Whether there was a picture at all, so that the encoder works.
+    pub fn delivered(&self) -> bool {
+        self.delivered
     }
 
     pub fn encoder_name(&self) -> &str {
@@ -187,19 +199,31 @@ impl ScreenEncoder {
         if changed {
             self.refine_left = REFINE_FRAMES;
         }
-        if !self.has_picture || !(changed || keyframe || self.refine_left > 0) {
+        if !self.has_picture {
+            ensure!(self.created.elapsed() < PATIENCE, "沒有收到桌面畫面");
             return Ok(capture);
         }
-        if !changed {
+        // Some encoders keep the first pictures until they were given more,
+        // which a still screen does not do by itself.
+        if !(changed || keyframe || self.refine_left > 0 || !self.delivered) {
+            return Ok(capture);
+        }
+        if !changed && self.delivered {
             self.refine_left = self.refine_left.saturating_sub(1);
         }
         let started = Instant::now();
         self.last_frame = Some(started);
-        let picture = self.converter.convert()?;
-        capture.frame =
-            self.encoder
-                .encode(picture, self.frame_index, keyframe || self.frame_index == 0)?;
+        let fed_since = *self.fed_since.get_or_insert(started);
+        let picture = self.converter.convert().context(BrokenEncoder)?;
+        capture.frame = self
+            .encoder
+            .encode(picture, self.frame_index, keyframe || self.frame_index == 0)
+            .context(BrokenEncoder)?;
         self.frame_index += 1;
+        self.delivered |= capture.frame.is_some();
+        if !self.delivered && fed_since.elapsed() > PATIENCE {
+            return Err(anyhow::anyhow!("沒有輸出").context(BrokenEncoder));
+        }
         capture.work = started.elapsed();
         Ok(capture)
     }
@@ -524,14 +548,20 @@ struct Encoder {
 
 impl Encoder {
     fn new(
+        adapter: &IDXGIAdapter1,
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
         format: VideoFormat,
+        avoid: &[String],
     ) -> Result<Self> {
         let mut problems = Vec::new();
         for hardware in [true, false] {
-            for activate in find_encoders(hardware)? {
+            for activate in find_encoders(hardware.then_some(adapter))? {
                 let name = friendly_name(&activate);
+                if avoid.contains(&name) {
+                    problems.push(format!("{name}：無法使用"));
+                    continue;
+                }
                 match Self::open(&activate, device, context, format, name.clone(), hardware) {
                     Ok(encoder) => return Ok(encoder),
                     // Typically an encoder that belongs to another GPU.
@@ -738,7 +768,10 @@ impl Encoder {
     }
 }
 
-fn find_encoders(hardware: bool) -> Result<Vec<IMFActivate>> {
+/// The hardware encoders of `adapter`, or without one those in software. A
+/// laptop has two graphics cards, and the encoder of the one cannot read the
+/// pictures of the other, which some only notice while encoding.
+fn find_encoders(adapter: Option<&IDXGIAdapter1>) -> Result<Vec<IMFActivate>> {
     let input = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
         guidSubtype: MFVideoFormat_NV12,
@@ -747,18 +780,28 @@ fn find_encoders(hardware: bool) -> Result<Vec<IMFActivate>> {
         guidMajorType: MFMediaType_Video,
         guidSubtype: MFVideoFormat_H264,
     };
-    let kind = if hardware {
-        MFT_ENUM_FLAG_HARDWARE
-    } else {
-        MFT_ENUM_FLAG_SYNCMFT
+    let kind = match adapter {
+        Some(_) => MFT_ENUM_FLAG_HARDWARE,
+        None => MFT_ENUM_FLAG_SYNCMFT,
     };
+    let kind = kind | MFT_ENUM_FLAG_SORTANDFILTER;
     unsafe {
+        let mut attributes = None;
+        if let Some(adapter) = adapter {
+            MFCreateAttributes(&mut attributes, 1)?;
+            let id = adapter.GetDesc1()?.AdapterLuid;
+            let id = [id.LowPart.to_le_bytes(), id.HighPart.to_le_bytes()].concat();
+            if let Some(attributes) = &attributes {
+                attributes.SetBlob(&MFT_ENUM_ADAPTER_LUID, &id)?;
+            }
+        }
         let (mut list, mut count) = (std::ptr::null_mut(), 0);
-        MFTEnumEx(
+        MFTEnum2(
             MFT_CATEGORY_VIDEO_ENCODER,
-            kind | MFT_ENUM_FLAG_SORTANDFILTER,
+            kind,
             Some(&input),
             Some(&output),
+            attributes.as_ref(),
             &mut list,
             &mut count,
         )?;

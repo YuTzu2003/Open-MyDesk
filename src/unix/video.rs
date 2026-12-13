@@ -11,13 +11,16 @@ impl Decoder {
 }
 pub enum ScreenEncoder {}
 impl ScreenEncoder {
-    pub fn new(_: VideoSettings) -> Result<Self> {
+    pub fn new(_: VideoSettings, _: &[String]) -> Result<Self> {
         bail!("JPEG video backend")
     }
     pub fn outdated(&self, _: VideoSettings) -> bool {
         match *self {}
     }
     pub fn desktop(&self) -> (u32, u32) {
+        match *self {}
+    }
+    pub fn delivered(&self) -> bool {
         match *self {}
     }
     pub fn format(&self) -> VideoFormat {

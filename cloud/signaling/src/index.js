@@ -4,6 +4,9 @@
 // src/protocol.rs). It registers device IDs, passes on connection requests and
 // swaps network addresses. Screens and input never come here: binary messages
 // are refused. Connection history is not stored.
+//
+// Only whoever knows the whole address can use it: wss://HOST/ACCESS_KEY, to
+// which the app adds /ws. scripts/deploy-signaling.ps1 makes the key.
 import { DurableObject } from "cloudflare:workers";
 
 const PROTOCOL_VERSION = 3;
@@ -18,7 +21,12 @@ export default {
     const { pathname } = new URL(request.url);
     if (pathname === "/healthz") return new Response("ok");
     if (pathname === "/version") return new Response(String(PROTOCOL_VERSION));
-    if (pathname !== "/ws") return new Response("Not found", { status: 404 });
+    // Without a key anyone who finds the address could use it up.
+    if (!env.ACCESS_KEY) return new Response("ACCESS_KEY is not set", { status: 503 });
+    const key = /^\/([^/]+)\/ws$/.exec(pathname)?.[1];
+    if (!key || (await sha256(key)) !== (await sha256(env.ACCESS_KEY))) {
+      return new Response("Not found", { status: 404 });
+    }
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
       return new Response("WebSocket required", { status: 426 });
     }

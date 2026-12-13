@@ -11,7 +11,6 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
-    pub lan_mode: bool,
     pub lan_device_id: Option<String>,
     pub server_url: String,
     pub device_id: Option<String>,
@@ -22,17 +21,8 @@ pub struct AppConfig {
     /// Height of the picture sent to viewers; 0 keeps the native resolution.
     pub video_height: u32,
     pub video_fps: u32,
-    /// Skip the sign-in page, as chosen there before.
-    pub guest: bool,
     /// Closing the window leaves this computer reachable.
     pub run_in_background: bool,
-    pub share_clipboard: bool,
-    /// Tells whoever is connected what this computer is made of.
-    pub share_specs: bool,
-    /// Who may connect: whoever is confirmed at this computer, and whoever knows
-    /// its password.
-    pub accept_confirmed: bool,
-    pub accept_password: bool,
     /// Whether Windows was asked for permission to take over Remote Desktop.
     pub take_over_asked: bool,
 }
@@ -40,9 +30,8 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            lan_mode: true,
             lan_device_id: None,
-            server_url: "ws://127.0.0.1:9001".to_owned(),
+            server_url: String::new(),
             device_id: None,
             protected_token: None,
             protected_password: None,
@@ -50,12 +39,7 @@ impl Default for AppConfig {
             jpeg_quality: 55,
             video_height: 1080,
             video_fps: 60,
-            guest: false,
             run_in_background: true,
-            share_clipboard: true,
-            share_specs: true,
-            accept_confirmed: true,
-            accept_password: true,
             take_over_asked: false,
         }
     }
@@ -147,34 +131,16 @@ impl AppConfig {
         if config.display_name == UNNAMED {
             config.display_name = computer_name();
         }
-        let network = std::env::current_exe()?.with_file_name("network-config.json");
-        if network.exists() {
-            config.adopt_deployment(&fs::read(&network)?)?;
+        // What stood here before an address was filled in.
+        if config.server_url == "ws://127.0.0.1:9001" {
+            config.server_url.clear();
         }
         if let Ok(url) = std::env::var("REMOTEDESK_SIGNAL_URL") {
             if !url.trim().is_empty() {
                 config.server_url = url;
-                config.lan_mode = false;
             }
         }
         Ok(config)
-    }
-
-    /// Uses the packaged coordination service unless an address was already
-    /// chosen. Saving stores the new address, so a later switch back to LAN
-    /// mode is respected.
-    fn adopt_deployment(&mut self, json: &[u8]) -> Result<()> {
-        #[derive(Deserialize)]
-        struct Deployment {
-            signal_url: String,
-        }
-        let deployment: Deployment =
-            serde_json::from_slice(json).context("network-config.json 格式錯誤")?;
-        if self.server_url == Self::default().server_url {
-            self.server_url = deployment.signal_url;
-            self.lan_mode = false;
-        }
-        Ok(())
     }
 
     pub fn save(&self) -> Result<()> {
@@ -285,23 +251,6 @@ fn dir_is_writable(dir: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn packaged_service_replaces_only_the_unused_default() {
-        let json = br#"{"signal_url":"wss://signal.example"}"#;
-        let mut config = AppConfig::default();
-        config.adopt_deployment(json).unwrap();
-        assert_eq!(config.server_url, "wss://signal.example");
-        assert!(!config.lan_mode);
-
-        config.lan_mode = true;
-        config.adopt_deployment(json).unwrap();
-        assert!(config.lan_mode);
-
-        config.server_url = "wss://mine.example".into();
-        config.adopt_deployment(json).unwrap();
-        assert_eq!(config.server_url, "wss://mine.example");
-    }
 
     #[test]
     fn portable_base_follows_env_override() {

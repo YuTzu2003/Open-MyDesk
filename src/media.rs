@@ -5,7 +5,7 @@ use std::{
     collections::{HashSet, VecDeque},
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{Receiver, channel},
     },
     thread,
@@ -25,8 +25,8 @@ use remotedesk::{
     session::screen_available,
     share::{self, Share},
     video::{
-        CursorShape, Decoder, MediaMessage, Picture, ScreenEncoder, VideoSettings, blocked_message,
-        cursor_message, cursor_shape_message, video_message,
+        BrokenEncoder, CursorShape, Decoder, MediaMessage, Picture, ScreenEncoder, VideoSettings,
+        blocked_message, cursor_message, cursor_shape_message, video_message,
     },
 };
 #[cfg(not(target_os = "linux"))]
@@ -53,6 +53,8 @@ pub enum AppEvent {
     Hello(String, String),
     /// What the other side of this session told about itself.
     About(String, share::About),
+    /// The desktop background of the host of this session.
+    Wallpaper(String, Vec<u8>),
 }
 
 pub struct AppClient {
@@ -95,6 +97,9 @@ where
     AppClient { outbound, events }
 }
 
+/// Bytes that left this computer in sessions.
+pub static SENT: AtomicU64 = AtomicU64::new(0);
+
 pub fn send(
     crypto: &SharedCrypto,
     outbound: &UnboundedSender<Outbound>,
@@ -108,6 +113,7 @@ pub fn send(
         .get_mut(session)
         .and_then(|channel| channel.seal_bytes(session, plaintext).ok())
         .is_some_and(|packet| {
+            SENT.fetch_add(packet.len() as u64, Ordering::Relaxed);
             outbound
                 .send(Outbound::Binary(encode_relay_frame(session, &packet)))
                 .is_ok()
@@ -140,6 +146,16 @@ pub struct HostMedia {
     pub session: Mutex<Option<String>>,
     pub outbound: Mutex<Option<UnboundedSender<Outbound>>>,
     pub shutdown: AtomicBool,
+    /// Which of the capture threads counts, and when it last did something.
+    capture_turn: AtomicU64,
+    capture_beat: Mutex<Instant>,
+    /// The session that gets plain pictures, as video does not work for it.
+    plain: Mutex<Option<String>>,
+    jpeg_acknowledged: Mutex<Option<Instant>>,
+    /// Why there is no video.
+    problem: Mutex<String>,
+    /// The session and the text it was told last.
+    told: Mutex<(String, String)>,
 }
 
 impl HostMedia {
@@ -161,6 +177,12 @@ impl HostMedia {
             session: Mutex::new(None),
             outbound: Mutex::new(None),
             shutdown: AtomicBool::new(false),
+            capture_turn: AtomicU64::new(0),
+            capture_beat: Mutex::new(Instant::now()),
+            plain: Mutex::default(),
+            jpeg_acknowledged: Mutex::default(),
+            problem: Mutex::new("對方沒有使用影片".to_owned()),
+            told: Mutex::default(),
         })
     }
 
@@ -180,6 +202,11 @@ impl HostMedia {
                 if let Some(about) = share::parse_about(&message) {
                     return Some(AppEvent::About(session.to_owned(), about));
                 }
+                if message[0] == share::NO_PICTURE {
+                    *lock(&self.problem) = "控制端無法播放影片".to_owned();
+                    *lock(&self.plain) = Some(session.to_owned());
+                    return None;
+                }
                 self.share.receive(session, &message);
                 return None;
             }
@@ -188,6 +215,9 @@ impl HostMedia {
         };
         match payload {
             Ok(SecurePayload::Input(action)) => lock(&self.input).apply(session, action),
+            Ok(SecurePayload::FrameAck {
+                sequence: JPEG_SEQUENCE,
+            }) => *lock(&self.jpeg_acknowledged) = Some(Instant::now()),
             Ok(SecurePayload::FrameAck { sequence }) => lock(&self.flow).acknowledged(sequence),
             Ok(SecurePayload::VideoReady) => *lock(&self.video) = Some(session.to_owned()),
             Ok(SecurePayload::KeyframeRequest) => self.keyframe.store(true, Ordering::Relaxed),
@@ -196,27 +226,75 @@ impl HostMedia {
         None
     }
 
+    /// Keeps the screen coming: a driver that hangs or a thread that dies is
+    /// replaced, and then only sends plain pictures.
     pub fn start_capture(self: &Arc<Self>) {
         let this = self.clone();
         let _ = thread::Builder::new()
-            .name("remotedesk-screen-capture".to_owned())
-            .spawn(move || this.capture_loop());
+            .name("remotedesk-screen-guard".to_owned())
+            .spawn(move || {
+                let start = || {
+                    let worker = this.clone();
+                    let turn = this.capture_turn.fetch_add(1, Ordering::Relaxed) + 1;
+                    *lock(&this.capture_beat) = Instant::now();
+                    thread::Builder::new()
+                        .name("remotedesk-screen-capture".to_owned())
+                        .spawn(move || worker.capture_loop(turn))
+                };
+                let mut worker = start();
+                let mut looked = Instant::now();
+                while !this.shutdown.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(500));
+                    // The computer slept, and not only the worker.
+                    if looked.elapsed() > Duration::from_secs(3) {
+                        *lock(&this.capture_beat) = Instant::now();
+                    }
+                    looked = Instant::now();
+                    let finished = worker.as_ref().is_ok_and(|worker| worker.is_finished());
+                    let stuck = lock(&this.capture_beat).elapsed() > Duration::from_secs(6);
+                    if (finished || stuck) && !this.shutdown.load(Ordering::Relaxed) {
+                        tracing::warn!(finished, stuck, "screen capture is replaced");
+                        let session = lock(&this.session).clone();
+                        *lock(&this.plain) = session;
+                        *lock(&this.problem) = "擷取畫面的程式沒有回應".to_owned();
+                        worker = start();
+                    }
+                }
+            });
     }
 
-    fn capture_loop(&self) {
+    /// Tells the viewer how it gets the screen, for when something is wrong.
+    fn tell(&self, outbound: &UnboundedSender<Outbound>, session: &str, text: &str) {
+        let mut told = lock(&self.told);
+        if told.0 != session || told.1 != text {
+            *told = (session.to_owned(), text.to_owned());
+            send(&self.crypto, outbound, session, &share::note_message(text));
+        }
+    }
+
+    fn capture_loop(&self, turn: u64) {
         let mut current: Option<String> = None;
         let mut encoder: Option<ScreenEncoder> = None;
+        // Encoders that did not work here.
+        let mut avoid: Vec<String> = Vec::new();
         let mut retry_at = Instant::now();
         let mut checked = Instant::now();
         let mut sequence = 0u32;
         let mut reported = false;
+        let mut jpeg = JpegStream::new(self.jpeg_quality);
         while !self.shutdown.load(Ordering::Relaxed) {
+            if self.capture_turn.load(Ordering::Relaxed) != turn {
+                return;
+            }
+            *lock(&self.capture_beat) = Instant::now();
             let session = lock(&self.session).clone();
             if session != current {
                 current = session;
                 encoder = None;
                 retry_at = Instant::now();
                 reported = false;
+                jpeg = JpegStream::new(self.jpeg_quality);
+                *lock(&self.jpeg_acknowledged) = None;
                 *lock(&self.flow) = Flow::new();
             }
             let outbound = lock(&self.outbound).clone();
@@ -238,24 +316,40 @@ impl HostMedia {
                     encoder = None;
                 }
             }
-            let wants_video = cfg!(windows) && lock(&self.video).as_deref() == Some(session);
+            let plain = lock(&self.plain).as_ref() == Some(session);
+            let wants_video =
+                cfg!(windows) && !plain && lock(&self.video).as_deref() == Some(session);
+            if !wants_video {
+                encoder = None;
+            }
             if encoder.is_none() && wants_video && Instant::now() >= retry_at {
-                match ScreenEncoder::new(settings) {
+                match ScreenEncoder::new(settings, &avoid) {
                     Ok(new) => {
                         tracing::info!(encoder = new.encoder_name(), format = ?new.format());
-                        lock(&self.flow).set_target(new.format().target_bitrate());
+                        let mut flow = lock(&self.flow);
+                        *flow = Flow::new();
+                        flow.set_target(new.format().target_bitrate());
                         encoder = Some(new);
                     }
                     Err(error) => {
                         // For example the lock screen, or a virtual machine.
                         tracing::warn!("screen video unavailable: {error:#}");
+                        *lock(&self.problem) = format!("{error:#}");
                         retry_at = Instant::now() + Duration::from_secs(2);
                     }
                 }
+                // It may have taken long enough to be replaced.
+                continue;
             }
             let Some(active) = &mut encoder else {
-                self.send_jpeg(session, &outbound);
-                thread::sleep(Duration::from_millis(100));
+                let sent = self.send_jpeg(session, &outbound, &mut jpeg);
+                let problem = lock(&self.problem).clone();
+                let mode = if sent {
+                    "相容模式"
+                } else {
+                    "無法擷取桌面"
+                };
+                self.tell(&outbound, session, &format!("{mode}（{problem}）"));
                 continue;
             };
             let Some(bitrate) = lock(&self.flow).bitrate() else {
@@ -270,6 +364,16 @@ impl HostMedia {
                 Ok(capture) => capture,
                 Err(error) => {
                     tracing::info!("screen capture restarts: {error:#}");
+                    if !active.delivered() {
+                        // The same would happen again.
+                        let name = active.encoder_name().to_owned();
+                        *lock(&self.problem) = format!("{name}：{error:#}");
+                        if error.downcast_ref::<BrokenEncoder>().is_some() {
+                            avoid.push(name);
+                        } else {
+                            retry_at = Instant::now() + Duration::from_secs(5);
+                        }
+                    }
                     encoder = None;
                     continue;
                 }
@@ -286,25 +390,89 @@ impl HostMedia {
                 send(&self.crypto, &outbound, session, &cursor_message(position));
             }
             if let Some(frame) = capture.frame {
-                sequence = sequence.wrapping_add(1);
+                sequence = sequence.wrapping_add(1) % JPEG_SEQUENCE;
                 let message =
                     video_message(sequence, active.desktop(), active.format(), &frame.data);
                 lock(&self.flow).sent(sequence);
                 send(&self.crypto, &outbound, session, &message);
+                self.tell(&outbound, session, active.encoder_name());
             }
         }
     }
 
-    /// Compatibility path for viewers or screens without video support.
-    fn send_jpeg(&self, session: &str, outbound: &UnboundedSender<Outbound>) {
-        if let Some((width, height, jpeg)) = capture_jpeg(self.jpeg_quality) {
-            let payload = SecurePayload::Frame {
-                width,
-                height,
-                jpeg_base64: STANDARD.encode(jpeg),
-            };
-            send_payload(&self.crypto, outbound, session, &payload);
+    /// For viewers or screens without video support. Returns false if there is
+    /// no picture of the screen at all.
+    fn send_jpeg(
+        &self,
+        session: &str,
+        outbound: &UnboundedSender<Outbound>,
+        stream: &mut JpegStream,
+    ) -> bool {
+        if !stream.due(*lock(&self.jpeg_acknowledged)) {
+            thread::sleep(Duration::from_millis(5));
+            return true;
         }
+        let Some((width, height, jpeg)) = capture_jpeg(stream.quality) else {
+            thread::sleep(Duration::from_millis(250));
+            return false;
+        };
+        if stream.last == jpeg {
+            thread::sleep(Duration::from_millis(60));
+            return true;
+        }
+        let payload = SecurePayload::Frame {
+            width,
+            height,
+            jpeg_base64: STANDARD.encode(&jpeg),
+        };
+        stream.last = jpeg;
+        stream.sent = Some(Instant::now());
+        send_payload(&self.crypto, outbound, session, &payload);
+        true
+    }
+}
+
+/// Acknowledges a plain picture, which has no number of its own.
+const JPEG_SEQUENCE: u32 = u32::MAX;
+
+/// Plain pictures are large. The next one waits until the last one arrived, or
+/// a slow connection would fall behind more and more.
+struct JpegStream {
+    last: Vec<u8>,
+    sent: Option<Instant>,
+    best: u8,
+    quality: u8,
+}
+
+impl JpegStream {
+    fn new(quality: u8) -> Self {
+        Self {
+            last: Vec::new(),
+            sent: None,
+            best: quality,
+            quality,
+        }
+    }
+
+    fn due(&mut self, acknowledged: Option<Instant>) -> bool {
+        let Some(sent) = self.sent else { return true };
+        let Some(acknowledged) = acknowledged else {
+            // Earlier viewers never acknowledge.
+            return sent.elapsed() > Duration::from_millis(250);
+        };
+        if acknowledged < sent {
+            return sent.elapsed() > Duration::from_secs(5);
+        }
+        let delay = acknowledged - sent;
+        self.quality = if delay > Duration::from_millis(600) {
+            self.quality.saturating_sub(10).max(30.min(self.best))
+        } else if delay < Duration::from_millis(250) {
+            (self.quality + 5).min(self.best)
+        } else {
+            self.quality
+        };
+        self.sent = None;
+        true
     }
 }
 
@@ -584,6 +752,8 @@ pub struct RemoteScreen {
     pub cursor: Option<Option<(i32, i32)>>,
     /// The host is at its lock screen or an administrator prompt.
     pub blocked: bool,
+    /// How the host says it sends its screen.
+    pub note: String,
     arrivals: VecDeque<Instant>,
 }
 
@@ -609,6 +779,8 @@ impl RemoteScreen {
 pub struct ViewerMedia {
     pub screen: Mutex<RemoteScreen>,
     pub thumbnail: Mutex<Option<Vec<u8>>>,
+    /// Bytes that arrived.
+    pub received: AtomicU64,
     /// Set once this computer is known to decode video.
     pub can_decode: AtomicBool,
 }
@@ -634,7 +806,11 @@ impl ViewerMedia {
             this.can_decode.store(decoder.is_some(), Ordering::Relaxed);
             let mut spare = Picture::default();
             let mut last_thumbnail: Option<Instant> = None;
+            // Frames until the first picture, after which nothing is counted.
+            let mut undecoded = Some(0);
             move |session: &str, packet: &[u8]| {
+                this.received
+                    .fetch_add(packet.len() as u64, Ordering::Relaxed);
                 let opened = lock(&crypto).get_mut(session)?.open_bytes(session, packet);
                 let message = match opened {
                     Ok(message) if message.first() != Some(&b'{') => message,
@@ -645,6 +821,9 @@ impl ViewerMedia {
                             jpeg_base64,
                         }) => {
                             this.show_jpeg((width, height), &jpeg_base64);
+                            let sequence = JPEG_SEQUENCE;
+                            let ack = SecurePayload::FrameAck { sequence };
+                            send_payload(&crypto, &outbound, session, &ack);
                             if !lock(&this.screen).blocked
                                 && last_thumbnail
                                     .is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
@@ -680,6 +859,14 @@ impl ViewerMedia {
                     if let Some(about) = share::parse_about(&message) {
                         return Some(AppEvent::About(session.to_owned(), about));
                     }
+                    if let Some(jpeg) = share::parse_wallpaper(&message) {
+                        return Some(AppEvent::Wallpaper(session.to_owned(), jpeg));
+                    }
+                    if let Some(note) = share::parse_note(&message) {
+                        lock(&this.screen).note = note;
+                        repaint.request_repaint();
+                        return None;
+                    }
                     share.receive(session, &message);
                     return None;
                 }
@@ -691,8 +878,13 @@ impl ViewerMedia {
                         data,
                     } => {
                         let size = (size.0 as usize, size.1 as usize);
-                        match decoder.as_mut()?.decode(data, size, &mut spare) {
+                        let decoded = match &mut decoder {
+                            Some(decoder) => decoder.decode(data, size, &mut spare),
+                            None => Err(anyhow::anyhow!("no decoder")),
+                        };
+                        match decoded {
                             Ok(true) => {
+                                undecoded = None;
                                 let mut screen = lock(&this.screen);
                                 if !screen.blocked
                                     && last_thumbnail
@@ -718,6 +910,12 @@ impl ViewerMedia {
                                 decoder = Decoder::new().ok();
                                 let request = SecurePayload::KeyframeRequest;
                                 send_payload(&crypto, &outbound, session, &request);
+                            }
+                        }
+                        if let Some(frames) = &mut undecoded {
+                            *frames += 1;
+                            if *frames == 10 {
+                                send(&crypto, &outbound, session, &[share::NO_PICTURE]);
                             }
                         }
                         let ack = SecurePayload::FrameAck { sequence };
@@ -998,6 +1196,28 @@ mod tests {
     }
 
     #[test]
+    fn plain_pictures_wait_for_a_slow_connection() {
+        let ago = |ms| Instant::now() - Duration::from_millis(ms);
+        let mut stream = JpegStream::new(55);
+        assert!(stream.due(None));
+        // A viewer that never acknowledges gets a few per second.
+        stream.sent = Some(ago(100));
+        assert!(!stream.due(None));
+        stream.sent = Some(ago(300));
+        assert!(stream.due(None));
+        // The others get the next one when the last one arrived.
+        stream.sent = Some(ago(2000));
+        assert!(!stream.due(Some(ago(2500))));
+        assert!(stream.due(Some(ago(1000))));
+        assert_eq!(stream.quality, 45);
+        for _ in 0..5 {
+            stream.sent = Some(ago(100));
+            assert!(stream.due(Some(ago(50))));
+        }
+        assert_eq!(stream.quality, 55);
+    }
+
+    #[test]
     fn input_needs_permission_for_that_exact_session() {
         let mut input = HostInput::new();
         input.enigo = None; // never touch the real desktop
@@ -1109,7 +1329,7 @@ mod tests {
         });
         let viewer_crypto = SharedCrypto::default();
         let screen = Arc::new(ViewerMedia::default());
-        let controller = client::spawn_controller(url, id, "test".into(), false);
+        let controller = client::spawn_controller(true, Some(url), id, "test".into(), false);
         let viewer = screen.attach(controller, viewer_crypto.clone(), Share::new(true), ctx);
         let session = wait(&host, |e| match e {
             AppEvent::Net(NetEvent::Server(ServerMessage::SessionOffer { session_id, .. })) => {
