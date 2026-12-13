@@ -239,6 +239,9 @@ unsafe extern "C" {
     static kCMSampleAttachmentKey_NotSync: CFStringRef;
     static kCFAllocatorDefault: CFAllocatorRef;
     static kCFAllocatorNull: CFAllocatorRef;
+    /// CF allocator backed by libc malloc / free. Required when passing memory
+    /// returned by `malloc` into CoreMedia, so the matching free is used.
+    static kCFAllocatorMalloc: CFAllocatorRef;
 }
 
 #[repr(C)]
@@ -386,6 +389,9 @@ pub struct ScreenEncoder {
     display: CGDirectDisplayID,
     session: VTCompressionSessionRef,
     output: Arc<Mutex<SharedOutput>>,
+    /// Raw Arc pointer handed to the encode callback. Reclaimed in Drop so the
+    /// callback's shared state is not leaked for the process lifetime.
+    callback_ctx: *mut c_void,
     bitrate: u32,
     frame_index: i64,
     created: Instant,
@@ -431,23 +437,33 @@ impl ScreenEncoder {
                 let _ = Arc::from_raw(callback_ctx as *const Mutex<SharedOutput>);
                 return Err(err(status, "開啟 VideoToolbox 編碼器"));
             }
-            // Configure.
+            // Configure. A property-setting failure here must still invalidate
+            // the session and reclaim the callback context.
             let bitrate = format.target_bitrate();
-            set_prop(session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue)?;
-            set_prop(session, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)?;
-            {
-                let v = CFHolder(cf_number_u32(bitrate));
-                set_prop(session, kVTCompressionPropertyKey_AverageBitRate, v.0)?;
+            let configure = || -> Result<()> {
+                set_prop(session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue)?;
+                set_prop(session, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse)?;
+                {
+                    let v = CFHolder(cf_number_u32(bitrate));
+                    set_prop(session, kVTCompressionPropertyKey_AverageBitRate, v.0)?;
+                }
+                {
+                    let v = CFHolder(cf_number_u32(format.fps * 600));
+                    set_prop(session, kVTCompressionPropertyKey_MaxKeyFrameInterval, v.0)?;
+                }
+                {
+                    let v = CFHolder(cf_number_u32(format.fps));
+                    set_prop(session, kVTCompressionPropertyKey_ExpectedFrameRate, v.0)?;
+                }
+                set_prop(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel)?;
+                Ok(())
+            };
+            if let Err(error) = configure() {
+                VTCompressionSessionInvalidate(session);
+                CFRelease(session);
+                let _ = Arc::from_raw(callback_ctx as *const Mutex<SharedOutput>);
+                return Err(error);
             }
-            {
-                let v = CFHolder(cf_number_u32(format.fps * 600));
-                set_prop(session, kVTCompressionPropertyKey_MaxKeyFrameInterval, v.0)?;
-            }
-            {
-                let v = CFHolder(cf_number_u32(format.fps));
-                set_prop(session, kVTCompressionPropertyKey_ExpectedFrameRate, v.0)?;
-            }
-            set_prop(session, kVTCompressionPropertyKey_ProfileLevel, kVTProfileLevel_H264_High_AutoLevel)?;
             let _ = VTSessionSetProperty(session, kVTCompressionPropertyKey_H264EntropyMode, kVTH264EntropyMode_CABAC);
             Ok(Self {
                 settings,
@@ -456,6 +472,7 @@ impl ScreenEncoder {
                 display,
                 session,
                 output,
+                callback_ctx,
                 bitrate,
                 frame_index: 0,
                 created: Instant::now(),
@@ -570,6 +587,10 @@ impl Drop for ScreenEncoder {
             if !self.session.is_null() {
                 VTCompressionSessionInvalidate(self.session);
                 CFRelease(self.session);
+            }
+            if !self.callback_ctx.is_null() {
+                // Reclaim the Arc strong count we handed to the callback.
+                let _ = Arc::from_raw(self.callback_ctx as *const Mutex<SharedOutput>);
             }
         }
     }
@@ -775,6 +796,9 @@ pub struct Decoder {
     width: usize,
     height: usize,
     received: Arc<Mutex<Option<DecodedFrame>>>,
+    /// Raw Arc pointer handed to the VT decode callback. Reclaimed on session
+    /// teardown so the shared receive slot is not leaked.
+    callback_ctx: *mut c_void,
 }
 
 struct DecodedFrame {
@@ -794,6 +818,7 @@ impl Decoder {
             width: 0,
             height: 0,
             received: Arc::new(Mutex::new(None)),
+            callback_ctx: ptr::null_mut(),
         })
     }
 
@@ -851,6 +876,9 @@ impl Decoder {
 
     fn rebuild_session(&mut self, sps: &[u8], pps: &[u8]) -> Result<()> {
         unsafe {
+            // Tear down what was already there, including the Arc we handed to
+            // the previous session's callback — so a rebuild doesn't leak a
+            // strong count per cycle.
             if !self.format.is_null() {
                 CFRelease(self.format);
                 self.format = ptr::null();
@@ -858,6 +886,10 @@ impl Decoder {
             if let Some(s) = self.session.take() {
                 VTDecompressionSessionInvalidate(s);
                 CFRelease(s);
+            }
+            if !self.callback_ctx.is_null() {
+                let _ = Arc::from_raw(self.callback_ctx as *const Mutex<Option<DecodedFrame>>);
+                self.callback_ctx = ptr::null_mut();
             }
             let pointers = [sps.as_ptr(), pps.as_ptr()];
             let sizes = [sps.len(), pps.len()];
@@ -896,6 +928,7 @@ impl Decoder {
                 return Err(err(status, "開啟 VT 解碼器"));
             }
             self.session = Some(session);
+            self.callback_ctx = ctx;
         }
         Ok(())
     }
@@ -921,7 +954,7 @@ impl Decoder {
                 ptr::null(),
                 heap,
                 avcc.len(),
-                kCFAllocatorDefault,
+                kCFAllocatorMalloc,
                 ptr::null(),
                 0,
                 avcc.len(),
@@ -983,6 +1016,9 @@ impl Drop for Decoder {
             }
             if !self.format.is_null() {
                 CFRelease(self.format);
+            }
+            if !self.callback_ctx.is_null() {
+                let _ = Arc::from_raw(self.callback_ctx as *const Mutex<Option<DecodedFrame>>);
             }
         }
     }
