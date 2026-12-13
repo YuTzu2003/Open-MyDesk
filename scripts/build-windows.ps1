@@ -13,7 +13,7 @@
 param(
     [ValidateSet("exe", "msi", "all")]
     [string]$Package = "exe",
-    [string]$Version = "0.1.0"
+    [string]$Version = "1.0.0"
 )
 
 $ErrorActionPreference = "Stop"

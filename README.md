@@ -11,10 +11,10 @@ Open-MyDesk 是一個跨平台遠端桌面專案，可透過裝置ID在區域網
 
 ### 支援的執行環境
 
-1. **Windows x64**：安裝版下載 `Open-MyDesk-0.1.0.msi`，依安裝精靈完成安裝；免安裝版下載 `Open-MyDesk.exe` 後直接開啟。MSI 會設定登入後背景啟動，EXE不會自動加入開機啟動。
+1. **Windows x64**：安裝版下載 `Open-MyDesk-1.0.0.msi`，依安裝精靈完成安裝；免安裝版下載 `Open-MyDesk.exe` 後直接開啟。MSI 會設定登入後背景啟動，EXE不會自動加入開機啟動。
 2. **macOS Apple Silicon（M 系列）**：下載 `Open-MyDesk-macOS-arm64.dmg`，開啟後將程式拖到 Applications 資料夾。首次開啟若遭系統阻擋，依「系統設定 → 隱私權與安全性」提示允許；作為被控端須授予螢幕錄製與輔助使用權限。
-3. **Linux x86_64（Ubuntu／Debian）**：下載 `Open-MyDesk_0.1.0_amd64.deb`，在下載資料夾開啟終端機並執行 `sudo apt install ./Open-MyDesk_0.1.0_amd64.deb`，再從應用程式選單開啟 Open-MyDesk。
-4. **樹莓派 ARM64（64 位元 Raspberry Pi OS）**：下載 `Open-MyDesk_0.1.0_arm64.deb`，執行 `sudo apt install ./Open-MyDesk_0.1.0_arm64.deb` 安裝，再執行 `open-mydesk`。需要 X11 桌面；實機測試步驟見[跨平台說明](docs/NATIVE.md)。
+3. **Linux x86_64（Ubuntu／Debian）**：下載 `Open-MyDesk_1.0.0_amd64.deb`，在下載資料夾開啟終端機並執行 `sudo apt install ./Open-MyDesk_1.0.0_amd64.deb`，再從應用程式選單開啟 Open-MyDesk。
+4. **樹莓派 ARM64（64 位元 Raspberry Pi OS）**：下載 `Open-MyDesk_1.0.0_arm64.deb`，執行 `sudo apt install ./Open-MyDesk_1.0.0_arm64.deb` 安裝，再執行 `open-mydesk`。需要 X11 桌面；實機測試步驟見[跨平台說明](docs/NATIVE.md)。
 
 Linux 也提供 `.tar.gz` 免安裝版本。需使用 X11／Xorg 桌面；其他限制請參考[跨平台說明](docs/NATIVE.md)。
 
