@@ -108,7 +108,10 @@ pub struct Picture {
 #[cfg(windows)]
 #[path = "windows.rs"]
 mod backend;
-#[cfg(unix)]
+#[cfg(target_os = "macos")]
+#[path = "macos.rs"]
+mod backend;
+#[cfg(all(unix, not(target_os = "macos")))]
 #[path = "unix.rs"]
 mod backend;
 pub mod recorder;

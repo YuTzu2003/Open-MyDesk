@@ -120,8 +120,16 @@ impl OpenMyDeskApp {
                         history.begin(&session_id, true, &controller_name, None, address)
                     });
                     self.prune_auth_failures();
-                    let file_drop = if file_drop {
-                        if self.file_drop.code.is_some() && !self.file_drop.used {
+                    // If the "Receive files" window is open with a pending P2P
+                    // one-time code, any incoming offer is treated as a file
+                    // drop regardless of the controller-declared flag. SPAKE2
+                    // still validates with that code, so only the holder of the
+                    // QR can connect; the flag just steers what the host does
+                    // after. This keeps mobile clients working when they omit
+                    // the flag (treating file transfer as a full remote).
+                    let pending_drop = self.file_drop.code.is_some() && !self.file_drop.used;
+                    let file_drop = if file_drop || pending_drop {
+                        if pending_drop {
                             true
                         } else {
                             let reason = self.t(

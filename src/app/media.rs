@@ -13,6 +13,7 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use anyhow::{Context, Result, anyhow};
 use eframe::{
     egui::{self, ColorImage},
     egui_glow, glow,
@@ -41,6 +42,9 @@ use screenshots::Screen;
 #[cfg(target_os = "linux")]
 #[path = "unix/x11.rs"]
 mod x11;
+#[cfg(target_os = "linux")]
+#[path = "unix/wayland.rs"]
+mod wayland;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::SharedCrypto;
@@ -365,8 +369,9 @@ impl HostMedia {
                 }
             }
             let plain = lock(&self.plain).as_ref() == Some(session);
-            let wants_video =
-                cfg!(windows) && !plain && lock(&self.video).as_deref() == Some(session);
+            let wants_video = cfg!(any(windows, target_os = "macos"))
+                && !plain
+                && lock(&self.video).as_deref() == Some(session);
             if !wants_video {
                 encoder = None;
             }
@@ -390,7 +395,13 @@ impl HostMedia {
                 continue;
             }
             let Some(active) = &mut encoder else {
-                let sent = self.send_jpeg(session, &outbound, &mut jpeg);
+                let sent = match self.send_jpeg(session, &outbound, &mut jpeg) {
+                    Ok(()) => true,
+                    Err(error) => {
+                        *lock(&self.problem) = format!("{error:#}");
+                        false
+                    }
+                };
                 let problem = lock(&self.problem).clone();
                 let mode = if sent {
                     "相容模式"
@@ -469,18 +480,18 @@ impl HostMedia {
         session: &str,
         outbound: &UnboundedSender<Outbound>,
         stream: &mut JpegStream,
-    ) -> bool {
+    ) -> Result<()> {
         if !stream.due(*lock(&self.jpeg_acknowledged)) {
             thread::sleep(Duration::from_millis(5));
-            return true;
+            return Ok(());
         }
-        let Some((width, height, jpeg)) = capture_jpeg(stream.quality) else {
+        let (width, height, jpeg) = capture_jpeg(stream.quality).map_err(|error| {
             thread::sleep(Duration::from_millis(250));
-            return false;
-        };
+            error
+        })?;
         if stream.last == jpeg {
             thread::sleep(Duration::from_millis(60));
-            return true;
+            return Ok(());
         }
         let payload = SecurePayload::Frame {
             width,
@@ -490,7 +501,7 @@ impl HostMedia {
         stream.last = jpeg;
         stream.sent = Some(Instant::now());
         send_payload(&self.crypto, outbound, session, &payload);
-        true
+        Ok(())
     }
 }
 
@@ -538,20 +549,27 @@ impl JpegStream {
     }
 }
 
-fn capture_jpeg(quality: u8) -> Option<(u32, u32, Vec<u8>)> {
+fn capture_jpeg(quality: u8) -> Result<(u32, u32, Vec<u8>)> {
     #[cfg(target_os = "linux")]
     {
-        let captured = x11::capture()?;
-        Some((
+        if let Some((message, _)) = remotedesk::session::obstacle() {
+            return Err(anyhow!("{message}"));
+        }
+        let captured = if wayland::is_wayland() {
+            wayland::capture()?
+        } else {
+            x11::capture()?
+        };
+        Ok((
             captured.width(),
             captured.height(),
-            encode_jpeg(&captured, quality)?,
+            encode_jpeg(&captured, quality).context("無法編碼桌面畫面")?,
         ))
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let screen = Screen::all().ok()?.into_iter().next()?;
-        let captured = screen.capture().ok()?;
+        let screen = Screen::all().map_err(|error| anyhow!("無法列出螢幕：{error}"))?.into_iter().next().context("找不到可擷取的螢幕")?;
+        let captured = screen.capture().map_err(|error| anyhow!("螢幕擷取失敗：{error}"))?;
         #[cfg(target_os = "macos")]
         let (width, height) = (screen.display_info.width, screen.display_info.height);
         #[cfg(not(target_os = "macos"))]
@@ -560,8 +578,8 @@ fn capture_jpeg(quality: u8) -> Option<(u32, u32, Vec<u8>)> {
             captured.width(),
             captured.height(),
             captured.into_raw(),
-        )?;
-        Some((width, height, encode_jpeg(&image, quality)?))
+        ).context("螢幕畫面資料無效")?;
+        Ok((width, height, encode_jpeg(&image, quality).context("無法編碼桌面畫面")?))
     }
 }
 
@@ -678,15 +696,35 @@ impl Flow {
 pub struct HostInput {
     allowed: Option<String>,
     enigo: Option<Enigo>,
+    #[cfg(target_os = "linux")]
+    wayland: Option<wayland::WaylandInput>,
     keys: HashSet<u16>,
     buttons: HashSet<MouseButton>,
 }
 
 impl HostInput {
     fn new() -> Self {
+        // enigo 0.6's X11 backend panics when it cannot reach an X server
+        // (notably on Wayland sessions with no XWayland). Catch that so the
+        // host still runs; input then falls back to ydotool/wtype on Wayland.
+        #[cfg(target_os = "linux")]
+        let enigo = if wayland::is_wayland() {
+            None
+        } else {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                Enigo::new(&Settings::default()).ok()
+            }))
+            .unwrap_or(None)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let enigo = Enigo::new(&Settings::default()).ok();
         Self {
             allowed: None,
-            enigo: Enigo::new(&Settings::default()).ok(),
+            enigo,
+            #[cfg(target_os = "linux")]
+            wayland: wayland::is_wayland()
+                .then(wayland::WaylandInput::try_new)
+                .flatten(),
             keys: HashSet::new(),
             buttons: HashSet::new(),
         }
@@ -697,7 +735,15 @@ impl HostInput {
     }
 
     pub fn available(&self) -> bool {
-        self.enigo.is_some()
+        if self.enigo.is_some() {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            return self.wayland.is_some();
+        }
+        #[cfg(not(target_os = "linux"))]
+        false
     }
 
     /// Withdraws permission and lets go of everything still held down.
@@ -726,17 +772,34 @@ impl HostInput {
                     let _ = enigo.raw(code, direction);
                 }
             }
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(wl) = &self.wayland {
+            // X11 keysyms don't map 1:1 to evdev; use the raw code as the
+            // Linux keycode when it falls in the evdev range.
+            wl.key(u32::from(key), matches!(direction, Direction::Press));
         }
     }
 
     fn button(&mut self, button: MouseButton, direction: Direction) {
-        let button = match button {
+        let enigo_button = match button {
             MouseButton::Left => Button::Left,
             MouseButton::Right => Button::Right,
             MouseButton::Middle => Button::Middle,
         };
         if let Some(enigo) = &mut self.enigo {
-            let _ = enigo.button(button, direction);
+            let _ = enigo.button(enigo_button, direction);
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(wl) = &self.wayland {
+            let code = match button {
+                MouseButton::Left => 1,
+                MouseButton::Right => 2,
+                MouseButton::Middle => 3,
+            };
+            wl.button(code, matches!(direction, Direction::Press));
         }
     }
 
@@ -748,6 +811,11 @@ impl HostInput {
             InputAction::PointerMove { x, y } => {
                 if let Some(enigo) = &mut self.enigo {
                     let _ = enigo.move_mouse(x as i32, y as i32, Coordinate::Abs);
+                } else {
+                    #[cfg(target_os = "linux")]
+                    if let Some(wl) = &self.wayland {
+                        wl.move_mouse(x as i32, y as i32);
+                    }
                 }
             }
             InputAction::MouseButton { button, pressed } => {
@@ -768,6 +836,12 @@ impl HostInput {
                     if horizontal != 0 {
                         let _ = enigo.scroll(horizontal, Axis::Horizontal);
                     }
+                } else {
+                    #[cfg(target_os = "linux")]
+                    if let Some(wl) = &self.wayland {
+                        wl.scroll(vertical, false);
+                        wl.scroll(horizontal, true);
+                    }
                 }
             }
             InputAction::Key {
@@ -785,6 +859,11 @@ impl HostInput {
             InputAction::Text { value } => {
                 if let Some(enigo) = &mut self.enigo {
                     let _ = enigo.text(&value);
+                } else {
+                    #[cfg(target_os = "linux")]
+                    if let Some(wl) = &self.wayland {
+                        wl.text(&value);
+                    }
                 }
             }
         }
@@ -1338,6 +1417,10 @@ mod tests {
         {
             let mut input = lock(&host.input);
             input.enigo = None;
+            #[cfg(target_os = "linux")]
+            {
+                input.wayland = None;
+            }
             input.allow(session);
         }
         let mut controller =
@@ -1418,6 +1501,10 @@ mod tests {
     fn input_needs_permission_for_that_exact_session() {
         let mut input = HostInput::new();
         input.enigo = None; // never touch the real desktop
+        #[cfg(target_os = "linux")]
+        {
+            input.wayland = None;
+        }
         let press = || InputAction::Key {
             virtual_key: 0x41,
             pressed: true,
