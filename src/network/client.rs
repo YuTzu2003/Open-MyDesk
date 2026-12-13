@@ -253,6 +253,7 @@ async fn client_loop(
                         target_device_id: target_device_id.clone(),
                         controller_name: controller_name.clone(),
                         unattended: *unattended,
+                        file_drop: false,
                         protocol_version: PROTOCOL_VERSION,
                     },
                 )

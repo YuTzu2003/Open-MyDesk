@@ -131,7 +131,9 @@ impl OpenMyDeskApp {
     pub(crate) fn check_server(&mut self) {
         if self.server_input.trim().is_empty() && !self.config.server_url.is_empty() {
             self.use_server(String::new());
-            self.server_result = Some(Ok("已移除伺服器網址".to_owned()));
+            self.server_result = Some(Ok(self
+                .t("已移除伺服器網址", "Server URL removed")
+                .to_owned()));
             return;
         }
         let address = match client::server_address(&self.server_input) {
@@ -158,18 +160,24 @@ impl OpenMyDeskApp {
         };
         let result = match receiver.try_recv() {
             Err(TryRecvError::Empty) => return,
-            Err(TryRecvError::Disconnected) => Err("無法測試連線".to_owned()),
+            Err(TryRecvError::Disconnected) => {
+                Err(self.t("無法測試連線", "Unable to test connection").to_owned())
+            }
             Ok(result) => result,
         };
         let address = address.clone();
         self.checking_server = None;
         self.server_result = Some(match result {
             Err(error) => Err(error),
-            Ok(()) if self.in_session() => Err("連線使用中，請先中斷再變更伺服器".to_owned()),
+            Ok(()) if self.in_session() => Err(self
+                .t("連線使用中，請先中斷再變更伺服器", "Disconnect the active session before changing the server")
+                .to_owned()),
             Ok(()) => {
                 self.server_input.clone_from(&address);
                 self.use_server(address);
-                Ok("已連上伺服器，網址已儲存".to_owned())
+                Ok(self
+                    .t("已連上伺服器，網址已儲存", "Connected to server; URL saved")
+                    .to_owned())
             }
         });
     }

@@ -355,6 +355,7 @@ async fn serve_peer(
         controller_name,
         unattended,
         protocol_version,
+        file_drop,
     }) = serde_json::from_str::<ClientMessage>(&text)
     else {
         return Ok(());
@@ -374,6 +375,7 @@ async fn serve_peer(
         session_id: session_id.clone(),
         controller_name,
         unattended,
+        file_drop,
         address,
         target: Some(target_device_id),
     }));
@@ -545,6 +547,7 @@ mod tests {
                     controller_name: "test viewer".into(),
                     unattended: false,
                     protocol_version: PROTOCOL_VERSION,
+                    file_drop: false,
                 })
                 .unwrap()
                 .into(),

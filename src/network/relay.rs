@@ -234,6 +234,7 @@ fn handle_control(
             target_device_id,
             controller_name,
             unattended,
+            file_drop,
             protocol_version,
         } => {
             if protocol_version != PROTOCOL_VERSION {
@@ -253,6 +254,7 @@ fn handle_control(
                 target_device_id,
                 controller_name,
                 unattended,
+                file_drop,
             );
         }
         ClientMessage::Respond {
@@ -464,6 +466,7 @@ fn connect_to_host(
     target_device_id: String,
     controller_name: String,
     unattended: bool,
+    file_drop: bool,
 ) {
     let mut hub = state.0.hub.lock().unwrap_or_else(|p| p.into_inner());
     let session_id = Uuid::new_v4().to_string();
@@ -542,6 +545,7 @@ fn connect_to_host(
             session_id: session_id.clone(),
             controller_name,
             unattended,
+            file_drop,
             address: None,
             target: None,
         },
@@ -884,6 +888,71 @@ fn finish_connection_record(
 #[cfg(test)]
 mod candidate_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn file_drop_connect_reaches_session_offer_and_old_json_defaults_false() {
+        let database = Database::open(std::path::Path::new(":memory:")).unwrap();
+        let (host_tx, mut host_rx) = mpsc::unbounded_channel();
+        let (controller_tx, _controller_rx) = mpsc::unbounded_channel();
+        let state = RelayState(Arc::new(RelayInner {
+            database: Mutex::new(database),
+            hub: Mutex::new(Hub {
+                online: HashMap::from([(
+                    "device".into(),
+                    OnlineDevice {
+                        connection_id: "host".into(),
+                        tx: host_tx,
+                    },
+                )]),
+                connections: HashMap::from([(
+                    "controller".into(),
+                    Connection {
+                        device_id: None,
+                        role: ConnectionRole::Unregistered,
+                    },
+                )]),
+                ..Hub::default()
+            }),
+        }));
+        let connect: ClientMessage = serde_json::from_str(
+            r#"{"type":"connect","data":{"target_device_id":"device","controller_name":"controller","unattended":false,"file_drop":true,"protocol_version":3}}"#,
+        )
+        .unwrap();
+        handle_control(&state, "controller", &controller_tx, connect);
+        let Message::Text(offer) = host_rx.try_recv().unwrap() else {
+            panic!("expected session offer")
+        };
+        assert!(matches!(
+            serde_json::from_str::<ServerMessage>(&offer).unwrap(),
+            ServerMessage::SessionOffer {
+                file_drop: true,
+                ..
+            }
+        ));
+
+        let old_connect: ClientMessage = serde_json::from_str(
+            r#"{"type":"connect","data":{"target_device_id":"device","controller_name":"controller","unattended":false,"protocol_version":3}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            old_connect,
+            ClientMessage::Connect {
+                file_drop: false,
+                ..
+            }
+        ));
+        let old_offer: ServerMessage = serde_json::from_str(
+            r#"{"type":"session_offer","data":{"session_id":"old","controller_name":"controller","unattended":false}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            old_offer,
+            ServerMessage::SessionOffer {
+                file_drop: false,
+                ..
+            }
+        ));
+    }
 
     #[test]
     fn direct_endpoints_require_consent_and_never_accept_third_party_senders() {

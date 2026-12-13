@@ -23,7 +23,7 @@ use windows::{
             },
         },
     },
-    core::{PCWSTR, w},
+    core::{HSTRING, PCWSTR, w},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,8 +151,10 @@ extern "system" fn window_procedure(
 fn menu(window: HWND) -> Option<Action> {
     unsafe {
         let menu = CreatePopupMenu().ok()?;
-        let _ = AppendMenuW(menu, MF_STRING, 1, w!("開啟 Open-MyDesk"));
-        let _ = AppendMenuW(menu, MF_STRING, 2, w!("結束（停止遠端存取）"));
+        let open_label = HSTRING::from(remotedesk::i18n::tr("開啟 Open-MyDesk", "Open Open-MyDesk"));
+        let quit_label = HSTRING::from(remotedesk::i18n::tr("結束（停止遠端存取）", "Quit (stop remote access)"));
+        let _ = AppendMenuW(menu, MF_STRING, 1, &open_label);
+        let _ = AppendMenuW(menu, MF_STRING, 2, &quit_label);
         let mut at = POINT::default();
         let _ = GetCursorPos(&mut at);
         // Otherwise the menu does not close when clicking elsewhere.
@@ -181,7 +183,13 @@ fn add_icon(window: HWND) -> bool {
             .or_else(|_| LoadIconW(None, IDI_APPLICATION));
         data.hIcon = icon.unwrap_or_default();
     }
-    fill(&mut data.szTip, "Open-MyDesk 正在背景執行");
+    fill(
+        &mut data.szTip,
+        remotedesk::i18n::tr(
+            "Open-MyDesk 正在背景執行",
+            "Open-MyDesk is running in background",
+        ),
+    );
     unsafe { Shell_NotifyIconW(NIM_ADD, &data) }.as_bool()
 }
 

@@ -89,7 +89,9 @@ impl SystemClipboard {
     }
 
     pub fn set_files(&self, files: RemoteFiles) {
-        self.command(Command::SetFiles(files));
+        if let Err(files) = crate::system::route_received_files(files) {
+            self.command(Command::SetFiles(files));
+        }
     }
 
     /// Takes files off the clipboard that can no longer be read.

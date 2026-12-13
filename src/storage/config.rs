@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    pub language: String,
     pub lan_device_id: Option<String>,
     pub server_url: String,
     pub device_id: Option<String>,
@@ -38,6 +39,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            language: "zh-TW".to_owned(),
             lan_device_id: None,
             server_url: String::new(),
             device_id: None,
@@ -129,6 +131,19 @@ impl AppConfig {
         fs::create_dir_all(dirs.data_dir())
             .with_context(|| format!("create {}", dirs.data_dir().display()))?;
         Ok(dirs.data_dir().to_path_buf())
+    }
+
+    /// Where received files land: the user's Downloads folder under an
+    /// `Open-MyDesk` subfolder, or a `received` folder in the data directory
+    /// when the OS reports no Downloads folder (e.g. a portable install). The
+    /// folder is created.
+    pub fn download_dir() -> Result<PathBuf> {
+        let base = directories::UserDirs::new()
+            .and_then(|dirs| dirs.download_dir().map(Path::to_path_buf))
+            .map(|downloads| downloads.join("Open-MyDesk"))
+            .map_or_else(|| Self::data_dir().map(|dir| dir.join("received")), Ok)?;
+        fs::create_dir_all(&base).with_context(|| format!("create {}", base.display()))?;
+        Ok(base)
     }
 
     pub fn load() -> Result<Self> {

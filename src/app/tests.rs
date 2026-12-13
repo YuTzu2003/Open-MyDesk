@@ -659,6 +659,7 @@ fn hosted(id: &str, started: bool) -> HostSession {
     HostSession {
         session_id: id.into(),
         controller_name: id.into(),
+        file_drop: false,
         allow_control: true,
         started_at: started.then(Instant::now),
         authenticated: started,
@@ -677,6 +678,43 @@ fn hosting(session: HostSession) -> Viewer {
     lock(&viewer.app.host_media.input).allow(&session.session_id);
     viewer.app.host_session = Some(session);
     viewer
+}
+
+#[test]
+fn non_file_drop_offer_uses_password_consent_and_preserves_pending_receive_code() {
+    let mut viewer = Viewer::new();
+    viewer.app.host_client = viewer.app.controller_client.take();
+    viewer.app.receiving = true;
+    viewer.app.receive_mode = ReceiveMode::P2p;
+    viewer.app.file_drop.code = Some("pending-code".into());
+    viewer.app.file_drop.used = false;
+    viewer.app.config.protected_password = Some("configured-password".into());
+
+    let ctx = viewer.ctx.clone();
+    viewer.app.handle_host_event(
+        &ctx,
+        NetEvent::Server(ServerMessage::SessionOffer {
+            session_id: "password-session".into(),
+            controller_name: "another computer".into(),
+            unattended: false,
+            file_drop: false,
+            address: None,
+            target: None,
+        }),
+    );
+
+    let offer = viewer.app.incoming_offer.as_ref().unwrap();
+    assert!(!offer.file_drop);
+    assert_eq!(viewer.app.file_drop.code.as_deref(), Some("pending-code"));
+    assert!(!viewer.app.file_drop.used);
+    assert!(matches!(
+        viewer.sent.try_recv(),
+        Ok(Outbound::Control(ClientMessage::SessionOptions {
+            password: true,
+            confirm: true,
+            ..
+        }))
+    ));
 }
 
 #[test]
@@ -778,6 +816,7 @@ fn the_next_controller_takes_over_only_once_it_is_verified() {
             session_id: id.into(),
             controller_name: id.into(),
             unattended: false,
+            file_drop: false,
             device_id: "ABCD1234EF56".into(),
         };
         viewer.app.start_host_auth(offer, true);

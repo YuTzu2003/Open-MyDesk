@@ -45,7 +45,7 @@ Section: net
 Priority: optional
 Architecture: $deb_arch
 Maintainer: Open-MyDesk
-Depends: $depends
+Depends: $depends, fonts-noto-cjk
 Description: Open-MyDesk remote desktop
  Connect to another computer using its device ID.
 EOF

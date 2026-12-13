@@ -26,13 +26,18 @@ impl OpenMyDeskApp {
                 .frame(Frame::new().fill(SESSION_BAR))
                 .show(ui, |ui| self.draw_session_bar(ui, ctx));
         }
+        let en = self.en();
         let blocked = lock(&self.viewer.screen).blocked;
         if blocked {
             bar(Panel::top("session-blocked"), RAISED, 10).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.set_height(CONTROL_HEIGHT);
                     dot(ui, BUSY);
-                    ui.label("對方電腦停在鎖定畫面或系統管理員確認視窗，解除後即可繼續操控。");
+                    ui.label(tr(
+                        en,
+                        "對方電腦停在鎖定畫面或系統管理員確認視窗，解除後即可繼續操控。",
+                        "The remote computer is at a lock screen or admin prompt. Unlock or dismiss it to continue.",
+                    ));
                 });
             });
         }
@@ -52,13 +57,14 @@ impl OpenMyDeskApp {
 
     /// One slim line above the picture: which computer it is, and its controls.
     pub(crate) fn draw_session_bar(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let en = self.en();
         let height = 44.0;
         ui.horizontal(|ui| {
             ui.set_height(height);
             ui.spacing_mut().item_spacing.x = 0.0;
             // Which computer it is, with the way out beside it.
             let name = self.computer_name(&self.controller_target);
-            let name = name.unwrap_or_else(|| "遠端電腦".to_owned());
+            let name = name.unwrap_or_else(|| tr(en, "遠端電腦", "Remote PC").to_owned());
             let white = Color32::from_gray(245);
             let mut job =
                 egui::text::LayoutJob::simple_singleline(name, bold(ui.ctx(), 17.0), white);
@@ -74,7 +80,7 @@ impl OpenMyDeskApp {
             ui.painter().galley(start, galley, white);
             let close =
                 Rect::from_center_size(tab.right_center() - vec2(22.0, 0.0), vec2(26.0, 26.0));
-            if bar_button(ui, close, Icon::Close, false, "中斷連線").clicked() {
+            if bar_button(ui, close, Icon::Close, false, tr(en, "中斷連線", "Disconnect")).clicked() {
                 self.stop_controller();
             }
 
@@ -95,7 +101,7 @@ impl OpenMyDeskApp {
             );
             let copy =
                 Rect::from_center_size(field.right_center() - vec2(17.0, 0.0), vec2(26.0, 24.0));
-            if bar_button(ui, copy, Icon::Copy, false, "複製 ID").clicked() {
+            if bar_button(ui, copy, Icon::Copy, false, tr(en, "複製 ID", "Copy ID")).clicked() {
                 ui.ctx().copy_text(self.controller_target.clone());
             }
 
@@ -110,7 +116,12 @@ impl OpenMyDeskApp {
                     ui.painter().line_segment([center, center + hand], stroke);
                 }
                 ui.add_space(7.0);
-                let text = format!("已連線 {}", clock_time(start.elapsed().as_secs()));
+                let elapsed = clock_time(start.elapsed().as_secs());
+                let text = if en {
+                    format!("Connected {elapsed}")
+                } else {
+                    format!("已連線 {elapsed}")
+                };
                 ui.label(
                     RichText::new(text)
                         .size(14.0)
@@ -120,41 +131,53 @@ impl OpenMyDeskApp {
             }
             if !self.controller_allow_control {
                 ui.add_space(12.0);
-                ui.label(RichText::new("僅觀看").color(Color32::from_gray(180)));
+                ui.label(RichText::new(tr(en, "僅觀看", "View only")).color(Color32::from_gray(180)));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(8.0);
                 let on = self.fullscreen;
-                let hint = if on { "離開全螢幕" } else { "全螢幕" };
+                let hint = if on {
+                    tr(en, "離開全螢幕", "Exit fullscreen")
+                } else {
+                    tr(en, "全螢幕", "Fullscreen")
+                };
                 if bar_icon(ui, Icon::Fullscreen, on, hint).clicked() {
                     self.set_fullscreen(ctx, !on);
                 }
                 let on = self.actual_size;
                 let hint = if on {
-                    "符合視窗大小"
+                    tr(en, "符合視窗大小", "Fit to window")
                 } else {
-                    "實際尺寸"
+                    tr(en, "實際尺寸", "Actual size")
                 };
                 if bar_icon(ui, Icon::ActualSize, on, hint).clicked() {
                     self.actual_size = !on;
                 }
                 let on = self.show_traffic;
                 let hint = if on {
-                    "隱藏傳輸數據"
+                    tr(en, "隱藏傳輸數據", "Hide stats")
                 } else {
-                    "顯示傳輸數據"
+                    tr(en, "顯示傳輸數據", "Show stats")
                 };
                 if bar_icon(ui, Icon::Traffic, on, hint).clicked() {
                     self.show_traffic = !on;
                 }
-                if bar_icon(ui, Icon::Computer, false, "電腦配備").clicked() {
+                if bar_icon(ui, Icon::Computer, false, tr(en, "電腦配備", "System specs")).clicked() {
                     self.show_specs(&self.controller_target.clone());
                 }
                 let bare = self.bare_keys;
                 let hint = if bare {
-                    "鍵盤直接傳到對方，用對方的輸入法\n按一下改用這台電腦的輸入法"
+                    tr(
+                        en,
+                        "鍵盤直接傳到對方，用對方的輸入法\n按一下改用這台電腦的輸入法",
+                        "Raw keys sent to remote (uses remote IME)\nClick to use local input method",
+                    )
                 } else {
-                    "使用這台電腦的輸入法\n按一下改成鍵盤直接傳到對方"
+                    tr(
+                        en,
+                        "使用這台電腦的輸入法\n按一下改成鍵盤直接傳到對方",
+                        "Using local input method\nClick to send raw keys to remote",
+                    )
                 };
                 if self.controller_allow_control
                     && bar_icon(ui, Icon::Keyboard, bare, hint).clicked()
@@ -162,35 +185,63 @@ impl OpenMyDeskApp {
                     self.use_bare_keys(!bare);
                 }
                 if let Some(err) = lock(&self.viewer.recording_error).take() {
-                    self.notice = format!("錄影中斷：{err}");
+                    self.notice = if en {
+                        format!("Recording stopped: {err}")
+                    } else {
+                        format!("錄影中斷：{err}")
+                    };
                 }
                 let recording = self.viewer.is_recording();
                 let rec_hint = if recording {
-                    "停止螢幕錄影並儲存 MP4"
+                    tr(en, "停止螢幕錄影並儲存 MP4", "Stop recording and save MP4")
                 } else {
-                    "開始螢幕錄影（儲存為 MP4）"
+                    tr(en, "開始螢幕錄影（儲存為 MP4）", "Start screen recording (MP4)")
                 };
                 if bar_icon(ui, Icon::Record, recording, rec_hint).clicked() {
                     if recording {
                         if let Some(res) = self.viewer.stop_recording() {
                             match res {
-                                Ok(path) => self.notice = format!("已儲存錄影：{}", path.display()),
-                                Err(err) => self.notice = format!("儲存錄影失敗：{err:#}"),
+                                Ok(path) => {
+                                    self.notice = if en {
+                                        format!("Saved recording: {}", path.display())
+                                    } else {
+                                        format!("已儲存錄影：{}", path.display())
+                                    }
+                                }
+                                Err(err) => {
+                                    self.notice = if en {
+                                        format!("Failed to save recording: {err:#}")
+                                    } else {
+                                        format!("儲存錄影失敗：{err:#}")
+                                    }
+                                }
                             }
                         }
                     } else {
                         let fallback = AppConfig::data_dir().ok();
                         match self.viewer.start_recording(fallback.as_deref()) {
-                            Ok(path) => self.notice = format!("開始錄影：{}", path.display()),
-                            Err(err) => self.notice = format!("無法開始錄影：{err:#}"),
+                            Ok(path) => {
+                                self.notice = if en {
+                                    format!("Recording started: {}", path.display())
+                                } else {
+                                    format!("開始錄影：{}", path.display())
+                                }
+                            }
+                            Err(err) => {
+                                self.notice = if en {
+                                    format!("Cannot start recording: {err:#}")
+                                } else {
+                                    format!("無法開始錄影：{err:#}")
+                                }
+                            }
                         }
                     }
                 }
                 let audio_on = !self.audio_muted;
                 let audio_hint = if audio_on {
-                    "遠端音訊開啟中（按一下靜音）"
+                    tr(en, "遠端音訊開啟中（按一下靜音）", "Remote audio on (click to mute)")
                 } else {
-                    "遠端音訊已靜音（按一下開啟）"
+                    tr(en, "遠端音訊已靜音（按一下開啟）", "Remote audio muted (click to unmute)")
                 };
                 if bar_icon(ui, Icon::Audio, audio_on, audio_hint).clicked() {
                     self.audio_muted = !self.audio_muted;
@@ -199,9 +250,17 @@ impl OpenMyDeskApp {
                 if self.controller_allow_control {
                     let auto_lock = self.lock_remote_on_disconnect;
                     let auto_hint = if auto_lock {
-                        "已啟用：中斷連線後自動鎖定對方螢幕"
+                        tr(
+                            en,
+                            "已啟用：中斷連線後自動鎖定對方螢幕",
+                            "Enabled: auto-lock remote screen on disconnect",
+                        )
                     } else {
-                        "中斷連線後自動鎖定對方螢幕"
+                        tr(
+                            en,
+                            "中斷連線後自動鎖定對方螢幕",
+                            "Auto-lock remote screen on disconnect",
+                        )
                     };
                     if bar_icon(ui, Icon::AutoLock, auto_lock, auto_hint).clicked() {
                         let next = !auto_lock;
@@ -210,7 +269,13 @@ impl OpenMyDeskApp {
                             &remotedesk::protocol::SecurePayload::SetLockOnDisconnect(next),
                         );
                     }
-                    if bar_icon(ui, Icon::LockNow, false, "立即鎖定對方電腦螢幕").clicked()
+                    if bar_icon(
+                        ui,
+                        Icon::LockNow,
+                        false,
+                        tr(en, "立即鎖定對方電腦螢幕", "Lock remote screen now"),
+                    )
+                    .clicked()
                     {
                         self.send_controller_payload(
                             &remotedesk::protocol::SecurePayload::LockScreen,

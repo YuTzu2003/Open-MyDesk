@@ -217,6 +217,7 @@ export class SignalingHub extends DurableObject {
       session_id: id,
       controller_name: text(data.controller_name, 80),
       unattended: data.unattended === true,
+      file_drop: data.file_drop === true,
     });
     this.send(ws, "session_waiting", { session_id: id });
     // Keep an earlier alarm: it belongs to an older session.

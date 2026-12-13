@@ -31,7 +31,12 @@ impl OpenMyDeskApp {
                     self.authenticate_controller(&typed.trim().to_uppercase());
                 } else {
                     self.controller_secret = typed;
-                    self.controller_status = "正在建立連線，請稍後再送出驗證碼".to_owned();
+                    self.controller_status = self
+                        .t(
+                            "正在建立連線，請稍後再送出驗證碼",
+                            "Connecting, please wait before sending code",
+                        )
+                        .to_owned();
                 }
             }
             return;
@@ -54,7 +59,7 @@ impl OpenMyDeskApp {
         self.connecting = false;
         self.controller_password = None;
         self.controller_secret.clear();
-        self.controller_status = "尚未連線".to_owned();
+        self.controller_status = self.t("尚未連線", "Not connected").to_owned();
     }
 
     pub(crate) fn saved_password(&self) -> Option<String> {
@@ -76,13 +81,15 @@ impl OpenMyDeskApp {
         };
         let own = [&self.config.lan_device_id, &self.config.device_id];
         if own.into_iter().flatten().any(|id| *id == target) {
-            self.controller_status = "請輸入另一台電腦的 ID".into();
+            self.controller_status = self
+                .t("請輸入另一台電腦的 ID", "Enter another computer's ID")
+                .into();
             return;
         }
         self.computers.last_refresh = None;
         self.direct_peer = None;
         self.controller_target = target.clone();
-        self.controller_status = "正在連線…".to_owned();
+        self.controller_status = self.t("正在連線…", "Connecting…").to_owned();
         self.controller_session_id = None;
         self.controller_ready = None;
         self.controller_started_at = None;
@@ -137,20 +144,35 @@ impl OpenMyDeskApp {
     pub(crate) fn stop_controller(&mut self) {
         if let Some(result) = self.viewer.stop_recording() {
             match result {
-                Ok(path) => self.notice = format!("已儲存錄影：{}", path.display()),
-                Err(error) => self.notice = format!("儲存錄影失敗：{error:#}"),
+                Ok(path) => {
+                    self.notice = if self.en() {
+                        format!("Saved recording: {}", path.display())
+                    } else {
+                        format!("已儲存錄影：{}", path.display())
+                    }
+                }
+                Err(error) => {
+                    self.notice = if self.en() {
+                        format!("Failed to save recording: {error:#}")
+                    } else {
+                        format!("儲存錄影失敗：{error:#}")
+                    }
+                }
             }
         }
         *lock(&self.viewer.audio) = None;
         self.lock_remote_on_disconnect = false;
-        self.end_attempt(Outcome::Cancelled, "由這台電腦中斷");
+        self.end_attempt(
+            Outcome::Cancelled,
+            self.t("由這台電腦中斷", "Disconnected by this computer"),
+        );
         self.release_controller_inputs();
         self.leave_share();
         self.clear_crypto_for_controller();
         if let Some(session_id) = self.controller_session_id.clone() {
             self.send_controller_control(ClientMessage::CloseSession {
                 session_id,
-                reason: "控制端中斷".to_owned(),
+                reason: self.t("控制端中斷", "Disconnected by controller").to_owned(),
             });
         }
         if let Some(client) = self.controller_client.take() {
@@ -162,7 +184,7 @@ impl OpenMyDeskApp {
         self.controller_allow_control = false;
         self.controller_authenticated = false;
         self.clear_remote_screen();
-        self.controller_status = "已中斷".to_owned();
+        self.controller_status = self.t("已中斷", "Disconnected").to_owned();
         self.direct_peer = None;
         self.clear_crypto_for_controller();
     }
@@ -191,7 +213,9 @@ impl OpenMyDeskApp {
                     self.history
                         .note(|history| history.address(attempt, &address));
                 }
-                self.controller_status = "已連通，驗證中…".into();
+                self.controller_status = self
+                    .t("已連通，驗證中…", "Connected, authenticating…")
+                    .into();
             }
             NetEvent::DirectRtt(ms) => self.relay_rtt_ms = Some(ms),
             NetEvent::Found { lan } => self.controller_lan = Some(lan),
@@ -200,7 +224,7 @@ impl OpenMyDeskApp {
             NetEvent::Status(status) => {
                 if self.controller_client.is_some() {
                     if status.contains("重連") || status.contains("中斷") {
-                        self.controller_status = "重連中…".to_owned();
+                        self.controller_status = self.t("重連中…", "Reconnecting…").to_owned();
                         self.release_controller_inputs();
                     } else {
                         self.controller_status = status;
@@ -210,7 +234,9 @@ impl OpenMyDeskApp {
             NetEvent::Server(message) => match message {
                 ServerMessage::SessionWaiting { session_id } => {
                     self.controller_session_id = Some(session_id);
-                    self.controller_status = "等待被控端確認".to_owned();
+                    self.controller_status = self
+                        .t("等待被控端確認", "Waiting for remote confirmation")
+                        .to_owned();
                 }
                 ServerMessage::SessionAccepted {
                     session_id,
@@ -218,7 +244,9 @@ impl OpenMyDeskApp {
                 } => {
                     self.controller_session_id = Some(session_id);
                     self.controller_allow_control = allow_control;
-                    self.controller_status = "已接受，等待驗證".to_owned();
+                    self.controller_status = self
+                        .t("已接受，等待驗證", "Accepted, authenticating")
+                        .to_owned();
                 }
                 ServerMessage::SessionOptions {
                     session_id,
@@ -245,7 +273,7 @@ impl OpenMyDeskApp {
                         host_message: host_pake_message,
                         secret_kind,
                     });
-                    self.controller_status = "驗證中".to_owned();
+                    self.controller_status = self.t("驗證中", "Authenticating").to_owned();
                 }
                 ServerMessage::SessionActive {
                     session_id,
@@ -260,7 +288,7 @@ impl OpenMyDeskApp {
                     self.controller_allow_control = allow_control;
                     self.controller_started_at = Some(Instant::now());
                     self.connecting = false;
-                    self.controller_status = "已連線".to_owned();
+                    self.controller_status = self.t("已連線", "Connected").to_owned();
                     self.remember(|store, id| store.connected(id));
                     if let Some(password) = self.controller_used_password.take() {
                         let keep = self.remember_password.then_some(password);
@@ -318,17 +346,30 @@ impl OpenMyDeskApp {
                         .map(|time| time.with_timezone(&chrono::Local).format("%Y/%m/%d %H:%M"))
                         .map(|time| format!("，最後上線：{time}"))
                         .unwrap_or_default();
-                    let reason = format!(
-                        "連線失敗：區域網路和伺服器都找不到 {device_id}{seen}。請確認 ID 正確，對方也已開啟程式"
-                    );
+                    let reason = if self.en() {
+                        format!(
+                            "Connection failed: {device_id} was not found on LAN or server{seen}. Verify the ID and make sure the app is running."
+                        )
+                    } else {
+                        format!(
+                            "連線失敗：區域網路和伺服器都找不到 {device_id}{seen}。請確認 ID 正確，對方也已開啟程式"
+                        )
+                    };
                     self.fail_controller(Outcome::Failed, reason);
                 }
                 ServerMessage::Busy { device_id } => {
-                    let reason = format!("裝置 {device_id} 正在使用中");
+                    let reason = if self.en() {
+                        format!("Device {device_id} is currently in a session")
+                    } else {
+                        format!("裝置 {device_id} 正在使用中")
+                    };
                     self.fail_controller(Outcome::Failed, reason);
                 }
                 ServerMessage::VersionMismatch { .. } => {
-                    let reason = "協調服務與桌面程式版本不相容，請同步更新到 P2P 版本";
+                    let reason = self.t(
+                        "協調服務與桌面程式版本不相容，請同步更新到 P2P 版本",
+                        "Server and app versions are incompatible; please update both.",
+                    );
                     self.fail_controller(Outcome::Failed, reason.into());
                 }
                 ServerMessage::DeviceStatus {
@@ -337,7 +378,12 @@ impl OpenMyDeskApp {
                     ..
                 } => {
                     self.controller_status = if online {
-                        "裝置在線".to_owned()
+                        self.t("裝置在線", "Device online").to_owned()
+                    } else if self.en() {
+                        format!(
+                            "Device offline, last seen: {}",
+                            last_seen_utc.unwrap_or_else(|| "Unknown".to_owned())
+                        )
                     } else {
                         format!(
                             "裝置離線，最後上線：{}",
@@ -386,11 +432,15 @@ impl OpenMyDeskApp {
             }
             // Whoever is asked for the password must prove to know it.
             SecretKind::Confirmed => {
-                let reason = "連線失敗：對方沒有驗證密碼".to_owned();
+                let reason = self
+                    .t("連線失敗：對方沒有驗證密碼", "Connection failed: remote computer has no password")
+                    .to_owned();
                 self.fail_controller(Outcome::Failed, reason);
             }
             SecretKind::OneTimeCode => {
-                self.controller_status = "請輸入被控端顯示的驗證碼".to_owned();
+                self.controller_status = self
+                    .t("請輸入被控端顯示的驗證碼", "Enter the verification code shown on the remote PC")
+                    .to_owned();
             }
         }
     }
@@ -422,10 +472,14 @@ impl OpenMyDeskApp {
                     session_id: ready.session_id,
                     message: client_message,
                 });
-                self.controller_status = "驗證中…".to_owned();
+                self.controller_status = self.t("驗證中…", "Authenticating…").to_owned();
             }
             Err(error) => {
-                self.controller_status = format!("建立加密工作階段失敗：{error:#}");
+                self.controller_status = if self.en() {
+                    format!("Failed to create secure session: {error:#}")
+                } else {
+                    format!("建立加密工作階段失敗：{error:#}")
+                };
             }
         }
     }
@@ -439,7 +493,9 @@ impl OpenMyDeskApp {
             Some(SecurePayload::AuthChallenge) => {
                 if self.send_to_host(session_id, &SecurePayload::AuthConfirm) {
                     self.controller_authenticated = true;
-                    self.controller_status = "驗證成功，等待畫面".to_owned();
+                    self.controller_status = self
+                        .t("驗證成功，等待畫面", "Authenticated, waiting for screen")
+                        .to_owned();
                     if self.viewer.can_decode.load(Ordering::Relaxed) {
                         self.send_to_host(session_id, &SecurePayload::VideoReady);
                     }
@@ -453,12 +509,14 @@ impl OpenMyDeskApp {
                 }
                 self.send_controller_control(ClientMessage::CloseSession {
                     session_id: session_id.to_owned(),
-                    reason: "密碼錯誤".to_owned(),
+                    reason: self.t("密碼錯誤", "Wrong password").to_owned(),
                 });
                 // The coordination service does not report back what was closed here.
-                self.end_attempt(Outcome::Wrong, "密碼錯誤");
+                self.end_attempt(Outcome::Wrong, self.t("密碼錯誤", "Wrong password"));
                 self.stop_controller();
-                self.controller_status = "密碼錯誤，請再試一次".to_owned();
+                self.controller_status = self
+                    .t("密碼錯誤，請再試一次", "Wrong password, please try again")
+                    .to_owned();
             }
         }
     }
@@ -487,6 +545,7 @@ impl OpenMyDeskApp {
             let about = share::about_message(&About {
                 device_id: id,
                 specs: None,
+                ..About::default()
             });
             media::send(&self.crypto, &client.outbound, &session, &about);
         }

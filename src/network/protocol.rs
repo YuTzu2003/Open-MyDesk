@@ -16,6 +16,8 @@ pub enum ClientMessage {
         controller_name: String,
         #[serde(default)]
         unattended: bool,
+        #[serde(default)]
+        file_drop: bool,
         protocol_version: u16,
     },
     Respond {
@@ -78,6 +80,8 @@ pub enum ServerMessage {
         controller_name: String,
         #[serde(default)]
         unattended: bool,
+        #[serde(default)]
+        file_drop: bool,
         /// Where the controller is, if this is known already.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         address: Option<std::net::IpAddr>,

@@ -37,7 +37,10 @@ impl SystemClipboard {
     }
 
     /// Files that arrive while they are pasted exist on Windows only.
-    pub fn set_files(&self, _: RemoteFiles) {
+    pub fn set_files(&self, files: RemoteFiles) {
+        if crate::system::route_received_files(files).is_ok() {
+            return;
+        }
         if let Some(share) = self.share.upgrade() {
             share.tell("對方複製了檔案，但這台電腦的系統還不支援貼上對方的檔案");
         }

@@ -69,7 +69,7 @@ bash scripts/build-macos.sh
 以下系統套件以 Ubuntu 24.04 為例：
 ```bash
 sudo apt update
-sudo apt install build-essential libxkbcommon-dev libxkbcommon-x11-dev libgl1-mesa-dev libwayland-dev cmake nasm fonts-noto-cjk
+sudo apt install build-essential libxkbcommon-dev libxkbcommon-x11-dev libgl1-mesa-dev libwayland-dev cmake nasm dpkg-dev fonts-noto-cjk
 ```
 
 編譯並執行：

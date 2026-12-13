@@ -29,7 +29,7 @@ impl OpenMyDeskApp {
             device_id: self.config.device_id.clone(),
             token,
         });
-        self.host_ready = "正在啟動…".to_owned();
+        self.host_ready = self.t("正在啟動…", "Starting…").to_owned();
         self.host_status.clone_from(&self.host_ready);
         let lan_ids = self.config.lan_device_id.clone().into_iter().collect();
         self.update_card();
@@ -37,19 +37,22 @@ impl OpenMyDeskApp {
     }
 
     pub(crate) fn stop_host(&mut self) {
-        self.end_host_sessions("被控端暫停接受連線", "被控端中斷");
+        self.end_host_sessions(
+            self.t("被控端暫停接受連線", "Remote access paused by host"),
+            self.t("被控端中斷", "Disconnected by host"),
+        );
         if let Some(client) = self.host_client.take() {
             let _ = client.outbound.send(Outbound::Stop);
         }
         *lock(&self.host_media.outbound) = None;
         self.host_pake = None;
         if let Some(offer) = self.incoming_offer.take() {
-            self.history.note(|history| {
-                history.end(&offer.session_id, Outcome::Cancelled, "已暫停遠端存取")
-            });
+            let paused = self.t("已暫停遠端存取", "Remote access paused");
+            self.history
+                .note(|history| history.end(&offer.session_id, Outcome::Cancelled, paused));
         }
         self.host_auth_deadline = None;
-        self.host_status = "已暫停接受連線".to_owned();
+        self.host_status = self.t("已暫停接受連線", "Remote access paused").to_owned();
     }
 
     pub(crate) fn update_card(&self) {
@@ -107,6 +110,7 @@ impl OpenMyDeskApp {
                     session_id,
                     controller_name,
                     unattended,
+                    file_drop,
                     address,
                     target,
                 } => {
@@ -116,6 +120,21 @@ impl OpenMyDeskApp {
                         history.begin(&session_id, true, &controller_name, None, address)
                     });
                     self.prune_auth_failures();
+                    let file_drop = if file_drop {
+                        if self.file_drop.code.is_some() && !self.file_drop.used {
+                            true
+                        } else {
+                            let reason = self.t(
+                                "目前沒有待處理的檔案接收請求",
+                                "no pending file receive request",
+                            );
+                            self.notice = reason.to_owned();
+                            self.reject_offer(&session_id, reason);
+                            return;
+                        }
+                    } else {
+                        false
+                    };
                     if self.auth_failures.len() >= 5 {
                         self.reject_offer(&session_id, "驗證嘗試過多，請稍後再試");
                         return;
@@ -124,6 +143,7 @@ impl OpenMyDeskApp {
                         session_id,
                         controller_name,
                         unattended,
+                        file_drop,
                         device_id: target
                             .or_else(|| self.config.device_id.clone())
                             .unwrap_or_default(),
@@ -133,10 +153,12 @@ impl OpenMyDeskApp {
                         .host_session
                         .as_ref()
                         .is_some_and(|session| session.started_at.is_none());
-                    let password = self.config.protected_password.is_some();
+                    let password = !offer.file_drop && self.config.protected_password.is_some();
                     // Nobody can see a question on a screen that is not there.
                     let confirm = !hidden;
-                    if hidden && !self.can_take_over.load(Ordering::Relaxed) {
+                    if hidden
+                        && (offer.file_drop || !self.can_take_over.load(Ordering::Relaxed))
+                    {
                         let reason =
                             "對方電腦正由 Windows 遠端桌面使用。請先在對方電腦的首頁按「授權」";
                         self.reject_offer(&offer.session_id, reason);
@@ -219,8 +241,11 @@ impl OpenMyDeskApp {
                             if session.allow_control {
                                 lock(&self.host_media.input).allow(&session_id);
                             }
-                            *lock(&self.host_media.session) = Some(session_id);
-                            if session.allow_control
+                            if !session.file_drop {
+                                *lock(&self.host_media.session) = Some(session_id);
+                            }
+                            if !session.file_drop
+                                && session.allow_control
                                 && in_remote_desktop()
                                 && self.can_take_over.load(Ordering::Relaxed)
                             {
@@ -231,7 +256,9 @@ impl OpenMyDeskApp {
                                     }
                                 });
                             }
-                            if let Some(client) = &self.host_client {
+                            if let Some(client) = &self.host_client
+                                && !session.file_drop
+                            {
                                 let hello = share::hello_message(&self.config.display_name);
                                 media::send(
                                     &self.crypto,
@@ -245,18 +272,44 @@ impl OpenMyDeskApp {
                                     self.share.connect(id, send, false);
                                 }
                             }
+                            if session.file_drop {
+                                let files = remotedesk::system::receive_file_drop(
+                                    session.session_id.clone(),
+                                );
+                                let progress = Arc::new(Mutex::new(FileDropProgress::default()));
+                                self.file_drop.progress = progress.clone();
+                                let dir = remotedesk::config::AppConfig::download_dir()
+                                    .unwrap_or_else(|_| {
+                                        std::env::temp_dir().join("Open-MyDesk")
+                                    });
+                                start_file_drop_saver(files, dir, progress);
+                                if let Some(client) = &self.host_client {
+                                    let id = &session.session_id;
+                                    let send = share_sender(&self.crypto, &client.outbound, id);
+                                    self.share.connect(id, send, false);
+                                }
+                            }
                             if let Some(client) = &self.host_client {
                                 let crypto = self.crypto.clone();
                                 let outbound = client.outbound.clone();
                                 let id = session.session_id.clone();
+                                let role = if session.file_drop {
+                                    share::Role::FileDrop
+                                } else {
+                                    share::Role::Normal
+                                };
                                 thread::spawn(move || {
                                     let about = About {
                                         device_id: None,
                                         specs: Some(Specs::of_this_computer()),
+                                        role,
+                                        ..About::default()
                                     };
                                     let about = share::about_message(&about);
                                     media::send(&crypto, &outbound, &id, &about);
-                                    if let Some(jpeg) = wallpaper::of_this_computer() {
+                                    if role == share::Role::Normal
+                                        && let Some(jpeg) = wallpaper::of_this_computer()
+                                    {
                                         let jpeg = share::wallpaper_message(&jpeg);
                                         media::send(&crypto, &outbound, &id, &jpeg);
                                     }
@@ -341,12 +394,27 @@ impl OpenMyDeskApp {
     }
 
     pub(crate) fn start_host_auth(&mut self, offer: PendingOffer, allow_control: bool) {
+        let allow_control = allow_control && !offer.file_drop;
+        if offer.file_drop && (self.file_drop.used || self.file_drop.code.is_none()) {
+            let reason = self.t(
+                "目前沒有待處理的檔案接收請求",
+                "no pending file receive request",
+            );
+            self.notice = reason.to_owned();
+            self.reject_offer(&offer.session_id, reason);
+            return;
+        }
         if allow_control && !lock(&self.host_media.input).available() {
             self.notice = "無法初始化滑鼠與鍵盤控制，請重新啟動程式".into();
             self.reject_offer(&offer.session_id, "被控端無法初始化滑鼠與鍵盤控制");
             return;
         }
-        let (secret, secret_kind) = if !offer.unattended && self.config.protected_password.is_none()
+        let (secret, secret_kind) = if offer.file_drop {
+            let secret = self.file_drop.code.take().expect("checked above");
+            self.file_drop.used = true;
+            self.file_drop.session_id = Some(offer.session_id.clone());
+            (secret, SecretKind::OneTimeCode)
+        } else if !offer.unattended && self.config.protected_password.is_none()
         {
             (
                 Uuid::new_v4().simple().to_string()[..12].to_uppercase(),
@@ -379,7 +447,9 @@ impl OpenMyDeskApp {
             session_id: offer.session_id.clone(),
             allow_control,
             state,
-            verification_code: (matches!(secret_kind, SecretKind::OneTimeCode)).then_some(secret),
+            verification_code: (!offer.file_drop
+                && matches!(secret_kind, SecretKind::OneTimeCode))
+            .then_some(secret),
         });
         self.history
             .note(|history| history.method(&offer.session_id, offer.unattended));
@@ -387,6 +457,7 @@ impl OpenMyDeskApp {
         self.host_session = Some(HostSession {
             session_id: offer.session_id.clone(),
             controller_name: offer.controller_name,
+            file_drop: offer.file_drop,
             allow_control,
             started_at: None,
             authenticated: false,
@@ -595,6 +666,12 @@ impl OpenMyDeskApp {
             self.host_pake = None;
             self.host_auth_deadline = None;
         }
+        if self.file_drop.session_id.as_deref() == Some(session_id) {
+            remotedesk::system::stop_receiving_file_drop(session_id);
+            self.file_drop.session_id = None;
+            self.file_drop.code = None;
+            self.file_drop.used = true;
+        }
         self.clear_crypto(session_id);
     }
 
@@ -709,10 +786,54 @@ impl OpenMyDeskApp {
     }
 }
 
+fn start_file_drop_saver(
+    files: std::sync::mpsc::Receiver<remotedesk::share::RemoteFiles>,
+    dir: std::path::PathBuf,
+    progress: Arc<Mutex<FileDropProgress>>,
+) {
+    let worker_progress = progress.clone();
+    let result = thread::Builder::new()
+        .name("open-mydesk-file-drop".to_owned())
+        .spawn(move || {
+            for files in files {
+                let total: u64 = files
+                    .entries
+                    .iter()
+                    .filter(|entry| !entry.folder)
+                    .map(|entry| entry.size)
+                    .sum();
+                let result = share::save_into(&files, &dir, |path, done, total| {
+                    lock(&worker_progress).current = Some((path.to_owned(), done, total));
+                });
+                let mut progress = lock(&worker_progress);
+                progress.current = None;
+                match result {
+                    Ok(written) => {
+                        progress.received_files += written.len();
+                        progress.received_bytes += total;
+                        progress.last_error = None;
+                    }
+                    Err(error) => {
+                        progress.last_error = Some(format!(
+                            "{}: {error}",
+                            remotedesk::i18n::tr("檔案儲存失敗", "FileDrop save failed")
+                        ));
+                    }
+                }
+            }
+        });
+    if let Err(error) = result {
+        lock(&progress).last_error = Some(format!(
+            "{}: {error}",
+            remotedesk::i18n::tr("無法啟動檔案儲存工作程序", "FileDrop worker failed to start")
+        ));
+    }
+}
+
 pub(crate) fn connected_status(allow_control: bool) -> &'static str {
     if allow_control {
-        "已連線：允許操控"
+        remotedesk::i18n::tr("已連線：允許操控", "Connected: control allowed")
     } else {
-        "已連線：僅觀看"
+        remotedesk::i18n::tr("已連線：僅觀看", "Connected: view only")
     }
 }

@@ -198,11 +198,12 @@ pub(crate) fn bold(ctx: &egui::Context, size: f32) -> egui::FontId {
 
 /// Two sheets of paper.
 pub(crate) fn copy_button(ui: &mut Ui, rect: Rect) -> egui::Response {
+    let copy_label = remotedesk::i18n::tr("複製 ID", "Copy ID");
     let response = ui
         .interact(rect, ui.scope_id().with("copy-id"), Sense::click())
         .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text("複製 ID");
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "複製 ID"));
+        .on_hover_text(copy_label);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, copy_label));
     let fill = if response.hovered() || response.has_focus() {
         HOVER
     } else {
@@ -244,5 +245,5 @@ pub(crate) fn display_time(value: Option<&str>) -> String {
                 .format("%Y/%m/%d %H:%M")
                 .to_string()
         })
-        .unwrap_or_else(|| "未知".into())
+        .unwrap_or_else(|| remotedesk::i18n::tr("未知", "Unknown").into())
 }

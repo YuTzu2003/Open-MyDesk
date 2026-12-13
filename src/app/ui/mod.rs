@@ -5,6 +5,7 @@ mod history;
 mod home;
 mod remote;
 mod settings;
+mod transfer;
 #[cfg(test)]
 mod tests;
 mod widgets;
@@ -27,6 +28,20 @@ use remotedesk::{
 use widgets::*;
 
 use super::{BOLD, Page, OpenMyDeskApp, media::lock, video_settings};
+
+pub(crate) fn tr(english: bool, zh: &'static str, en: &'static str) -> &'static str {
+    remotedesk::i18n::tr_bool(english, zh, en)
+}
+
+impl OpenMyDeskApp {
+    pub(crate) fn en(&self) -> bool {
+        self.config.language == "en"
+    }
+
+    pub(crate) fn t(&self, zh: &'static str, en: &'static str) -> &'static str {
+        tr(self.en(), zh, en)
+    }
+}
 
 const BACKGROUND: Color32 = Color32::from_rgb(255, 255, 255);
 const BAR: Color32 = Color32::from_rgb(248, 249, 246);
@@ -58,7 +73,7 @@ const DEVICE_ID: Color32 = Color32::from_rgb(218, 30, 40);
 const GAP: f32 = 16.0;
 const PAGE_MARGIN: i8 = 24;
 const CONTROL_HEIGHT: f32 = 36.0;
-const LABEL_WIDTH: f32 = 120.0;
+const LABEL_WIDTH: f32 = 140.0;
 /// Height of a saved computer's picture compared to its width.
 const PREVIEW_SHAPE: f32 = 9.0 / 16.0;
 
@@ -100,6 +115,7 @@ impl OpenMyDeskApp {
         }
         self.draw_connect_dialog(&ctx);
         self.draw_rename_dialog(&ctx);
+        self.draw_receive_dialog(&ctx);
         self.draw_sidebar(ui);
         self.draw_status_bar(ui);
         if self.page == Page::Control {
@@ -108,7 +124,7 @@ impl OpenMyDeskApp {
         let page = egui::CentralPanel::default()
             .frame(Frame::new().fill(PAGE))
             .show(ui, |ui| {
-                egui::ScrollArea::vertical()
+                egui::ScrollArea::both()
                     .id_salt(self.page as u8)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
@@ -125,17 +141,19 @@ impl OpenMyDeskApp {
     }
 
     fn draw_sidebar(&mut self, ui: &mut Ui) {
+        let width = if ui.available_width() < 700.0 { 150.0 } else { 220.0 };
         Panel::left("navigation")
-            .exact_size(220.0)
+            .exact_size(width)
             .resizable(false)
             .frame(Frame::new().fill(BAR).inner_margin(16.0))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     logo(ui, 36.0);
-                    wordmark(ui, 138.0);
+                    if width > 180.0 { wordmark(ui, 138.0); }
                 });
                 ui.add_space(30.0);
-                for (page, label) in [(Page::Control, "我的工作區"), (Page::History, "連線紀錄")]
+                let en = self.config.language == "en";
+                for (page, label) in [(Page::Control, if en { "Workspace" } else { "我的工作區" }), (Page::History, if en { "History" } else { "連線紀錄" })]
                 {
                     if ui
                         .add_sized(
@@ -151,11 +169,19 @@ impl OpenMyDeskApp {
                 if ui
                     .add_sized(
                         [ui.available_width(), 40.0],
-                        egui::Button::selectable(self.page == Page::Settings, "設定"),
+                        egui::Button::selectable(self.page == Page::Settings, if en { "Settings" } else { "設定" }),
                     )
                     .clicked()
                 {
                     self.page = Page::Settings;
+                }
+                ui.add_space(22.0);
+                if ui
+                    .add_sized([ui.available_width(), 40.0], primary(if en { "Receive files" } else { "接收檔案" }, 0.0))
+                    .on_hover_text(if en { "Scan the QR code to send files to this computer" } else { "用手機掃 QR Code，把檔案傳到這台電腦" })
+                    .clicked()
+                {
+                    self.receiving = true;
                 }
             });
     }
@@ -170,9 +196,23 @@ impl OpenMyDeskApp {
     fn host_color(&self) -> Color32 {
         if self.host_client.is_none() {
             MUTED
-        } else if ["失敗", "錯誤", "中…", "重試", "中斷", "不相容"]
-            .iter()
-            .any(|word| self.host_status.contains(word))
+        } else if [
+            "失敗",
+            "錯誤",
+            "中…",
+            "重試",
+            "中斷",
+            "不相容",
+            "Failed",
+            "Error",
+            "...",
+            "…",
+            "Retry",
+            "Disconnected",
+            "Incompatible",
+        ]
+        .iter()
+        .any(|word| self.host_status.contains(word))
         {
             BUSY
         } else {
@@ -218,20 +258,35 @@ impl OpenMyDeskApp {
                 }) else {
                     return;
                 };
+                let en = self.en();
                 if started {
                     dot(ui, ONLINE);
-                    ui.label(format!(
-                        "{name} 正在{}這台電腦",
-                        if control { "操控" } else { "觀看" }
-                    ));
+                    let text = if en {
+                        if control {
+                            format!("{name} is controlling this computer")
+                        } else {
+                            format!("{name} is viewing this computer")
+                        }
+                    } else {
+                        format!(
+                            "{name} 正在{}這台電腦",
+                            if control { "操控" } else { "觀看" }
+                        )
+                    };
+                    ui.label(text);
                 } else {
-                    ui.label(format!("{name} 正在連線"));
+                    let text = if en {
+                        format!("{name} is connecting")
+                    } else {
+                        format!("{name} 正在連線")
+                    };
+                    ui.label(text);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let (label, reason) = if started {
-                        ("中斷連線", "被控端中斷")
+                        (tr(en, "中斷連線", "Disconnect"), tr(en, "被控端中斷", "Disconnected by host"))
                     } else {
-                        ("取消驗證", "被控端取消驗證")
+                        (tr(en, "取消驗證", "Cancel"), tr(en, "被控端取消驗證", "Cancelled by host"))
                     };
                     if ui.add(danger(label, 112.0)).clicked() {
                         self.send_host_control(ClientMessage::CloseSession {

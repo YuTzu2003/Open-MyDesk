@@ -121,6 +121,18 @@ pub fn parse_hello(message: &[u8]) -> Option<String> {
     Some(name.chars().filter(|c| !c.is_control()).take(80).collect())
 }
 
+/// What kind of session this peer wants. A phone that only drops files in asks
+/// for `FileDrop`, so the host saves what it sends instead of putting it on the
+/// clipboard, and never captures or sends its screen. Earlier versions that do
+/// not know the field default to `Normal`, the ordinary desktop session.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    #[default]
+    Normal,
+    FileDrop,
+}
+
 /// What both sides tell about themselves once the session is verified. Earlier
 /// versions ignore it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -128,6 +140,8 @@ pub fn parse_hello(message: &[u8]) -> Option<String> {
 pub struct About {
     pub device_id: Option<String>,
     pub specs: Option<Specs>,
+    /// What this peer wants from the session. Absent in older versions.
+    pub role: Role,
 }
 
 pub fn about_message(about: &About) -> Vec<u8> {
@@ -166,6 +180,7 @@ pub fn parse_about(message: &[u8]) -> Option<About> {
             .device_id
             .and_then(|id| crate::peers::normalize_id(&id).ok()),
         specs: about.specs.map(Specs::tidied),
+        role: about.role,
     })
 }
 
@@ -462,7 +477,7 @@ fn list(copied: &[PathBuf]) -> Option<(Vec<Entry>, Vec<PathBuf>)> {
 }
 
 /// Whether a path from the other side stays inside the folder it is pasted to.
-fn safe_path(path: &str) -> bool {
+pub fn safe_path(path: &str) -> bool {
     path.encode_utf16().count() < 260
         && path.split('\\').all(|name| {
             !name.is_empty()
@@ -593,6 +608,84 @@ impl io::Read for RemoteFile {
     }
 }
 
+/// Saves everything in `files` under `dir`, recreating the folder structure the
+/// other side sent. Reports `(relative_path, bytes_done, bytes_total)` after
+/// each piece. This is how a `FileDrop` session lands files on disk: the files
+/// are pulled piece by piece through the encrypted session, exactly like a
+/// paste, but written to `dir` instead of to the clipboard. Returns the paths
+/// actually written.
+pub fn save_into(
+    files: &RemoteFiles,
+    dir: &Path,
+    mut progress: impl FnMut(&str, u64, u64),
+) -> io::Result<Vec<PathBuf>> {
+    use std::io::Write as _;
+    let total: u64 = files
+        .entries
+        .iter()
+        .filter(|entry| !entry.folder)
+        .map(|entry| entry.size)
+        .sum();
+    let mut done = 0u64;
+    let mut written = Vec::new();
+    for (index, entry) in files.entries.iter().enumerate() {
+        if !safe_path(&entry.path) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        // `Entry::path` uses `\` between folders, whatever the platform.
+        let relative: PathBuf = entry.path.split('\\').collect();
+        let target = dir.join(&relative);
+        if entry.folder {
+            std::fs::create_dir_all(&target)?;
+            continue;
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut source = files.open(index).ok_or(io::ErrorKind::NotFound)?;
+        let final_path = unique_path(&target);
+        let part = final_path.with_extension("omd-part");
+        let mut file = File::create(&part)?;
+        let mut buffer = vec![0u8; PIECE as usize];
+        loop {
+            let read = source.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            file.write_all(&buffer[..read])?;
+            done += read as u64;
+            progress(&entry.path, done, total);
+        }
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&part, &final_path)?;
+        written.push(final_path);
+    }
+    Ok(written)
+}
+
+/// A path that does not exist yet: ` (2)`, ` (3)`, … is added before the
+/// extension when something is already there, so nothing is overwritten.
+pub fn unique_path(path: &Path) -> PathBuf {
+    if !path.exists() {
+        return path.to_path_buf();
+    }
+    let stem = path.file_stem().and_then(|name| name.to_str()).unwrap_or("file");
+    let extension = path.extension().and_then(|name| name.to_str());
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    for n in 2..10_000 {
+        let name = match extension {
+            Some(extension) => format!("{stem} ({n}).{extension}"),
+            None => format!("{stem} ({n})"),
+        };
+        let candidate = parent.join(name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    path.to_path_buf()
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -716,5 +809,36 @@ pub mod tests {
         share.copied(Copied::Text("public".into()), None);
         assert_eq!(next().unwrap(), b"\x11public");
         assert_eq!(parse_hello(&hello_message("PC\n1")).unwrap(), "PC1");
+    }
+
+    #[test]
+    fn file_drop_saves_a_whole_folder_to_disk() {
+        let (here, there) = pair();
+        let (root, large) = folder_with_files();
+        let files = offered(&here, &there, &[root.join("資料夾")]);
+        let out = std::env::temp_dir().join(format!("open-mydesk-drop-{}", uuid::Uuid::new_v4()));
+        let written = save_into(&files, &out, |_, _, _| {}).unwrap();
+        // The big file and the empty one land; the empty folder is recreated.
+        assert_eq!(written.len(), 2);
+        assert_eq!(std::fs::read(out.join("資料夾\\大檔.bin")).unwrap(), large);
+        assert_eq!(std::fs::read(out.join("資料夾\\空檔.txt")).unwrap(), b"");
+        assert!(out.join("資料夾\\空的").is_dir());
+        // A second drop of the same name does not overwrite.
+        let again = save_into(&files, &out, |_, _, _| {}).unwrap();
+        assert!(again.iter().all(|path| path.exists()));
+        assert_ne!(again[0], written[0]);
+
+        // About carries the role and survives a round trip; older JSON defaults.
+        let about = About {
+            role: Role::FileDrop,
+            ..About::default()
+        };
+        assert_eq!(parse_about(&about_message(&about)).unwrap().role, Role::FileDrop);
+        // JSON from an older version, with no `role`, defaults to Normal.
+        let old = [&[ABOUT], br#"{"device_id":null}"#.as_slice()].concat();
+        assert_eq!(parse_about(&old).unwrap().role, Role::Normal);
+
+        std::fs::remove_dir_all(root).unwrap();
+        std::fs::remove_dir_all(out).unwrap();
     }
 }

@@ -182,8 +182,34 @@ struct PendingOffer {
     session_id: String,
     controller_name: String,
     unattended: bool,
+    /// This offer was made with the receive dialog's live P2P code.
+    file_drop: bool,
     /// The ID of this computer that was asked for.
     device_id: String,
+}
+
+#[derive(Debug, Default, Copy, Clone, PartialEq, Eq)]
+enum ReceiveMode {
+    #[default]
+    Lan,
+    P2p,
+}
+
+#[derive(Default)]
+struct FileDropSession {
+    /// Code is present only while it can start one FileDrop session.
+    code: Option<String>,
+    used: bool,
+    session_id: Option<String>,
+    progress: Arc<Mutex<FileDropProgress>>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct FileDropProgress {
+    current: Option<(String, u64, u64)>,
+    received_files: usize,
+    received_bytes: u64,
+    last_error: Option<String>,
 }
 
 struct HostPake {
@@ -234,6 +260,7 @@ struct Asked {
 struct HostSession {
     session_id: String,
     controller_name: String,
+    file_drop: bool,
     allow_control: bool,
     started_at: Option<Instant>,
     authenticated: bool,
@@ -367,6 +394,14 @@ struct OpenMyDeskApp {
     server_input: String,
     checking_server: Option<(String, Receiver<Result<(), String>>)>,
     server_result: Option<Result<String, String>>,
+    /// Whether the "receive files" window is open.
+    receiving: bool,
+    receive_mode: ReceiveMode,
+    file_drop: FileDropSession,
+    /// The local-network receive endpoint, while that window is open.
+    receiver: Option<remotedesk::receive::Receiver>,
+    /// A rendered QR, kept until the string it encodes changes.
+    qr: Option<(String, TextureHandle)>,
 }
 
 impl OpenMyDeskApp {
@@ -378,7 +413,10 @@ impl OpenMyDeskApp {
 
     fn load(ctx: egui::Context) -> Self {
         let (mut config, mut notice) = match AppConfig::load() {
-            Ok(config) => (config, String::new()),
+            Ok(config) => {
+                remotedesk::i18n::set_language_code(&config.language);
+                (config, String::new())
+            }
             Err(error) => (
                 AppConfig::default(),
                 format!("無法載入設定，使用預設值：{error:#}"),
@@ -414,10 +452,10 @@ impl OpenMyDeskApp {
             notice,
             host_client: None,
             controller_client: None,
-            host_status: "尚未啟用".to_owned(),
+            host_status: remotedesk::i18n::tr("尚未啟用", "Not started").to_owned(),
             host_ready: String::new(),
             card: lan::Card::default(),
-            controller_status: "尚未連線".to_owned(),
+            controller_status: remotedesk::i18n::tr("尚未連線", "Not connected").to_owned(),
             incoming_offer: None,
             host_pake: None,
             host_session: None,
@@ -494,13 +532,24 @@ impl OpenMyDeskApp {
             server_input,
             checking_server: None,
             server_result: None,
+            receiving: false,
+            receive_mode: ReceiveMode::Lan,
+            file_drop: FileDropSession::default(),
+            receiver: None,
+            qr: None,
         }
     }
 
     fn save_config(&mut self) {
         match self.config.save() {
-            Ok(()) => self.notice = "設定已儲存".to_owned(),
-            Err(error) => self.notice = format!("儲存設定失敗：{error:#}"),
+            Ok(()) => self.notice = self.t("設定已儲存", "Settings saved").to_owned(),
+            Err(error) => {
+                self.notice = if self.en() {
+                    format!("Failed to save settings: {error:#}")
+                } else {
+                    format!("儲存設定失敗：{error:#}")
+                };
+            }
         }
     }
 
@@ -601,42 +650,66 @@ impl OpenMyDeskApp {
     }
 
     fn store_password(&mut self) {
+        let en = self.en();
         if self.new_password.chars().count() < 8 {
-            self.notice = "密碼至少需要 8 個字元".to_owned();
+            self.notice = remotedesk::i18n::tr_bool(en, "密碼至少需要 8 個字元", "Password must be at least 8 characters").to_owned();
             return;
         }
         if self.new_password != self.confirm_password {
-            self.notice = "兩次輸入的密碼不一致".to_owned();
+            self.notice = remotedesk::i18n::tr_bool(en, "兩次輸入的密碼不一致", "Passwords do not match").to_owned();
             return;
         }
         match self.config.set_password(Some(&self.new_password)) {
             Ok(()) => {
                 self.new_password.clear();
                 self.confirm_password.clear();
-                self.notice = "密碼已更新；舊密碼立即失效".to_owned();
+                self.notice = remotedesk::i18n::tr_bool(en, "密碼已更新；舊密碼立即失效", "Password updated; previous password is no longer valid").to_owned();
             }
-            Err(error) => self.notice = format!("設定密碼失敗：{error:#}"),
+            Err(error) => {
+                self.notice = if en {
+                    format!("Failed to set password: {error:#}")
+                } else {
+                    format!("設定密碼失敗：{error:#}")
+                };
+            }
         }
     }
 
     fn export_diagnostics(&mut self) {
+        let en = self.en();
         let source = match AppConfig::data_dir() {
             Ok(dir) => dir.join("events.jsonl"),
             Err(error) => {
-                self.export_status = format!("診斷檔路徑錯誤：{error:#}");
+                self.export_status = if en {
+                    format!("Invalid diagnostics path: {error:#}")
+                } else {
+                    format!("診斷檔路徑錯誤：{error:#}")
+                };
                 return;
             }
         };
         if !source.exists() {
-            self.export_status = "目前沒有診斷資料".to_owned();
+            self.export_status = remotedesk::i18n::tr_bool(en, "目前沒有診斷資料", "No diagnostics data yet").to_owned();
             return;
         }
         let destination = std::env::current_dir()
             .unwrap_or_default()
             .join("open-mydesk-diagnostics.jsonl");
         match std::fs::copy(&source, &destination) {
-            Ok(_) => self.export_status = format!("已匯出至 {}", destination.display()),
-            Err(error) => self.export_status = format!("匯出失敗：{error}"),
+            Ok(_) => {
+                self.export_status = if en {
+                    format!("Exported to {}", destination.display())
+                } else {
+                    format!("已匯出至 {}", destination.display())
+                }
+            }
+            Err(error) => {
+                self.export_status = if en {
+                    format!("Export failed: {error}")
+                } else {
+                    format!("匯出失敗：{error}")
+                }
+            }
         }
     }
 
@@ -682,7 +755,10 @@ impl OpenMyDeskApp {
             if !self.hidden {
                 self.hide_window(ctx);
                 if let Some(tray) = &self.tray {
-                    tray.notify("仍在背景執行，別人可以繼續連線。要結束請在這個圖示按右鍵。");
+                    tray.notify(self.t(
+                        "仍在背景執行，別人可以繼續連線。要結束請在這個圖示按右鍵。",
+                        "Still running in background so others can connect. Right-click this icon to quit.",
+                    ));
                 }
             }
         }
@@ -848,7 +924,10 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_icon(icon)
             .with_inner_size([1120.0, 760.0])
-            .with_min_inner_size([860.0, 560.0]),
+            // Clamp the requested size to the actual monitor before creating
+            // the window; retain a compact minimum for Raspberry Pi displays.
+            .with_min_inner_size([360.0, 280.0])
+            .with_clamp_size_to_monitor_size(true),
         // See `raw_input_hook`.
         clipboard_shortcuts: false,
         ..Default::default()

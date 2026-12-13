@@ -3,6 +3,7 @@ use super::*;
 
 impl OpenMyDeskApp {
     pub(crate) fn draw_host_verification_code(&mut self, ctx: &egui::Context) {
+        let en = self.en();
         let Some(code) = self
             .host_pake
             .as_ref()
@@ -10,26 +11,40 @@ impl OpenMyDeskApp {
         else {
             return;
         };
-        egui::Window::new("連線驗證碼")
+        egui::Window::new(tr(en, "連線驗證碼", "Verification code"))
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(ctx, |ui| {
                 ui.set_min_width(340.0);
-                ui.label("請將以下一次性驗證碼提供給控制端：");
+                ui.label(tr(
+                    en,
+                    "請將以下一次性驗證碼提供給控制端：",
+                    "Give this one-time code to the connecting person:",
+                ));
                 ui.add_space(12.0);
                 ui.label(RichText::new(code).size(32.0).strong().color(ACCENT_TEXT));
                 ui.add_space(12.0);
-                ui.label("對方輸入正確後才會建立連線。驗證碼將在驗證結束後失效。");
+                ui.label(tr(
+                    en,
+                    "對方輸入正確後才會建立連線。驗證碼將在驗證結束後失效。",
+                    "The connection starts once they enter it. The code expires after verification.",
+                ));
             });
     }
 
     pub(crate) fn draw_incoming_offer(&mut self, ctx: &egui::Context) {
+        let en = self.en();
         let Some(offer) = self.incoming_offer.clone() else {
             return;
         };
         let mut action = None;
-        egui::Window::new("收到遠端連線請求")
+        let title = if offer.file_drop {
+            tr(en, "收到檔案傳送請求", "Incoming file transfer")
+        } else {
+            tr(en, "收到遠端連線請求", "Incoming connection request")
+        };
+        egui::Window::new(title)
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
@@ -57,7 +72,7 @@ impl OpenMyDeskApp {
                         ui.horizontal(|ui| {
                             dot(ui, ONLINE);
                             ui.label(
-                                RichText::new("連線請求")
+                                RichText::new(tr(en, "連線請求", "Connection request"))
                                     .size(18.0)
                                     .strong()
                                     .color(Color32::WHITE),
@@ -75,7 +90,11 @@ impl OpenMyDeskApp {
                             monitor_icon(ui.painter(), icon.center(), MUTED);
                             ui.add_space(12.0);
                             ui.vertical(|ui| {
-                                ui.label(RichText::new("遠端裝置").size(13.0).color(MUTED));
+                                ui.label(
+                                    RichText::new(tr(en, "遠端裝置", "Remote device"))
+                                        .size(13.0)
+                                        .color(MUTED),
+                                );
                                 ui.add(
                                     egui::Label::new(
                                         RichText::new(&offer.controller_name)
@@ -86,24 +105,63 @@ impl OpenMyDeskApp {
                                     .truncate(),
                                 );
                                 ui.label(
-                                    RichText::new("想要連線到這台電腦").size(14.0).color(MUTED),
+                                    RichText::new(tr(
+                                        en,
+                                        if offer.file_drop {
+                                            "想傳送檔案到這台電腦"
+                                        } else {
+                                            "想要連線到這台電腦"
+                                        },
+                                        if offer.file_drop {
+                                            "wants to send files to this computer"
+                                        } else {
+                                            "wants to connect to this computer"
+                                        },
+                                    ))
+                                    .size(14.0)
+                                    .color(MUTED),
                                 );
                             });
                         });
                         ui.add_space(20.0);
                         ui.label(
-                            RichText::new("接受後，對方可以觀看畫面並操作滑鼠和鍵盤。")
-                                .color(MUTED),
+                            RichText::new(tr(
+                                en,
+                                if offer.file_drop {
+                                    "接受後，對方只能傳送檔案；檔案會存入下載資料夾。"
+                                } else {
+                                    "接受後，對方可以觀看畫面並操作滑鼠和鍵盤。"
+                                },
+                                if offer.file_drop {
+                                    "If accepted, they can only send files, which will be saved to Downloads."
+                                } else {
+                                    "If accepted, they can view your screen and control your mouse and keyboard."
+                                },
+                            ))
+                            .color(MUTED),
                         );
                         ui.add_space(20.0);
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 10.0;
                             let width = (ui.available_width() - 10.0) / 2.0;
-                            if ui.add_sized([width, 42.0], danger("拒絕", width)).clicked() {
+                            if ui
+                                .add_sized([width, 42.0], danger(tr(en, "拒絕", "Decline"), width))
+                                .clicked()
+                            {
                                 action = Some(None);
                             }
                             if ui
-                                .add_sized([width, 42.0], primary("接受連線", width))
+                                .add_sized(
+                                    [width, 42.0],
+                                    primary(
+                                        if offer.file_drop {
+                                            tr(en, "接受檔案", "Accept files")
+                                        } else {
+                                            tr(en, "接受連線", "Accept")
+                                        },
+                                        width,
+                                    ),
+                                )
                                 .clicked()
                             {
                                 action = Some(Some(true));
@@ -112,8 +170,11 @@ impl OpenMyDeskApp {
                     });
             });
         match action {
-            Some(Some(allow_control)) => self.start_host_auth(offer, allow_control),
-            Some(None) => self.reject_offer(&offer.session_id, "被控端拒絕了連線"),
+            Some(Some(allow_control)) => self.start_host_auth(offer.clone(), allow_control),
+            Some(None) => self.reject_offer(
+                &offer.session_id,
+                tr(en, "被控端拒絕了連線", "Declined by host"),
+            ),
             None => {}
         }
     }
@@ -123,6 +184,7 @@ impl OpenMyDeskApp {
         if !self.connecting {
             return;
         }
+        let en = self.en();
         let idle = self.controller_client.is_none();
         // Unknown until the other side answered.
         let (password, confirm) = self.controller_options.unwrap_or((true, true));
@@ -148,11 +210,12 @@ impl OpenMyDeskApp {
                 ui.set_width(380.0);
                 ui.spacing_mut().item_spacing.y = 10.0;
                 let id = group_id(&self.controller_target);
-                ui.label(
-                    RichText::new(format!("連線到 {}", name.as_ref().unwrap_or(&id)))
-                        .size(20.0)
-                        .strong(),
-                );
+                let title = if en {
+                    format!("Connect to {}", name.as_ref().unwrap_or(&id))
+                } else {
+                    format!("連線到 {}", name.as_ref().unwrap_or(&id))
+                };
+                ui.label(RichText::new(title).size(20.0).strong());
                 if name.is_some() {
                     ui.label(RichText::new(id).color(MUTED));
                 }
@@ -162,29 +225,41 @@ impl OpenMyDeskApp {
                     ui.horizontal(|ui| {
                         ui.add(egui::Spinner::new().size(16.0).color(ACCENT_TEXT));
                         ui.label(if asking && self.controller_options.is_some() {
-                            "等待對方在那台電腦上確認…"
+                            tr(en, "等待對方在那台電腦上確認…", "Waiting for confirmation on the remote PC…")
                         } else {
                             &self.controller_status
                         });
                     });
                 }
                 if code_field {
-                    ui.label("請輸入被控端顯示的一次性驗證碼：");
+                    ui.label(tr(
+                        en,
+                        "請輸入被控端顯示的一次性驗證碼：",
+                        "Enter the one-time code shown on the remote PC:",
+                    ));
                 } else if !password {
-                    let text = "對方沒有設定密碼，只能由對方在那台電腦上確認。";
+                    let text = tr(
+                        en,
+                        "對方沒有設定密碼，只能由對方在那台電腦上確認。",
+                        "No password is set on the remote PC; someone there must accept.",
+                    );
                     ui.label(RichText::new(text).color(DANGER));
                 } else if password_field {
                     ui.label(if asking && confirm {
-                        "知道密碼的話，直接輸入就能連線："
+                        tr(en, "知道密碼的話，直接輸入就能連線：", "Or enter the password to connect directly:")
                     } else {
-                        "請輸入對方電腦的密碼："
+                        tr(en, "請輸入對方電腦的密碼：", "Enter the remote computer's password:")
                     });
                 }
                 if password_field {
                     let secret = ui.add(
                         input(
                             &mut self.controller_secret,
-                            if code_field { "驗證碼" } else { "密碼" },
+                            if code_field {
+                                tr(en, "驗證碼", "Verification code")
+                            } else {
+                                tr(en, "密碼", "Password")
+                            },
                         )
                         .password(true)
                         .desired_width(ui.available_width()),
@@ -195,7 +270,10 @@ impl OpenMyDeskApp {
                     }
                     english_only(ui, &secret);
                     if !code_field {
-                        ui.checkbox(&mut self.remember_password, "記住密碼，下次直接連線");
+                        ui.checkbox(
+                            &mut self.remember_password,
+                            tr(en, "記住密碼，下次直接連線", "Remember password for next time"),
+                        );
                     }
                 }
                 ui.add_space(4.0);
@@ -205,9 +283,11 @@ impl OpenMyDeskApp {
                     if password_field || idle {
                         // Without a password, only asking once more is left.
                         let ready = idle || !self.controller_secret.is_empty();
-                        submit |= ui.add_enabled(ready, primary("連線", width)).clicked();
+                        submit |= ui
+                            .add_enabled(ready, primary(tr(en, "連線", "Connect"), width))
+                            .clicked();
                     }
-                    cancel = ui.add(secondary("取消", width)).clicked();
+                    cancel = ui.add(secondary(tr(en, "取消", "Cancel"), width)).clicked();
                 });
                 cancel |= ui.input(|i| i.key_pressed(egui::Key::Escape));
             });
@@ -219,6 +299,7 @@ impl OpenMyDeskApp {
     }
 
     pub(crate) fn draw_rename_dialog(&mut self, ctx: &egui::Context) {
+        let en = self.en();
         let Some(renaming) = &mut self.computers.renaming else {
             return;
         };
@@ -228,12 +309,15 @@ impl OpenMyDeskApp {
             .show(ctx, |ui| {
                 ui.set_width(380.0);
                 ui.spacing_mut().item_spacing.y = 10.0;
-                ui.label(RichText::new("編輯名稱").size(20.0).strong());
+                ui.label(RichText::new(tr(en, "編輯名稱", "Rename computer")).size(20.0).strong());
                 ui.label(RichText::new(group_id(&renaming.id)).color(MUTED));
                 let name = ui.add(
-                    input(&mut renaming.name, "電腦名稱，例如：家裡桌機")
-                        .char_limit(80)
-                        .desired_width(ui.available_width()),
+                    input(
+                        &mut renaming.name,
+                        tr(en, "電腦名稱，例如：家裡桌機", "Computer name, e.g. Home Desktop"),
+                    )
+                    .char_limit(80)
+                    .desired_width(ui.available_width()),
                 );
                 save = name.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 if !renaming.opened {
@@ -253,8 +337,8 @@ impl OpenMyDeskApp {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     let width = (ui.available_width() - 8.0) / 2.0;
-                    save |= ui.add(primary("儲存", width)).clicked();
-                    cancel = ui.add(secondary("取消", width)).clicked();
+                    save |= ui.add(primary(tr(en, "儲存", "Save"), width)).clicked();
+                    cancel = ui.add(secondary(tr(en, "取消", "Cancel"), width)).clicked();
                 });
                 cancel |= ui.input(|i| i.key_pressed(egui::Key::Escape));
             });
@@ -264,13 +348,20 @@ impl OpenMyDeskApp {
             if let Some(store) = &self.computers.store {
                 self.computers.message = match store.save_computer(&renaming.id, &renaming.name) {
                     Ok(()) => String::new(),
-                    Err(error) => format!("無法儲存名稱：{error:#}"),
+                    Err(error) => {
+                        if en {
+                            format!("Failed to save name: {error:#}")
+                        } else {
+                            format!("無法儲存名稱：{error:#}")
+                        }
+                    }
                 };
             }
         }
     }
 
     pub(crate) fn draw_specs_dialog(&mut self, ctx: &egui::Context) {
+        let en = self.en();
         let Some(shown) = &self.computers.showing else {
             return;
         };
@@ -280,7 +371,7 @@ impl OpenMyDeskApp {
             .show(ctx, |ui| {
                 ui.set_width(540.0);
                 ui.spacing_mut().item_spacing.y = 10.0;
-                ui.label(RichText::new("電腦配備").size(20.0).strong());
+                ui.label(RichText::new(tr(en, "電腦配備", "System specs")).size(20.0).strong());
                 ui.add(egui::Label::new(RichText::new(&shown.title).color(MUTED)).truncate());
                 ui.add_space(4.0);
                 if let Some((specs, at)) = &shown.specs {
@@ -298,15 +389,23 @@ impl OpenMyDeskApp {
                             ui.add(egui::Label::new(value).wrap());
                         });
                     }
-                    let text = format!("{} 連線時的資料", display_time(Some(at)));
+                    let text = if en {
+                        format!("Recorded at {}", display_time(Some(at)))
+                    } else {
+                        format!("{} 連線時的資料", display_time(Some(at)))
+                    };
                     ui.label(RichText::new(text).size(13.0).color(MUTED));
                 } else {
-                    ui.label(
+                    ui.label(tr(
+                        en,
                         "還沒有這台電腦的配備資料。兩台都更新到新版後，連線一次就會自動取得。",
-                    );
+                        "No hardware specs yet. Connect once with both computers updated to collect them automatically.",
+                    ));
                 }
                 ui.add_space(4.0);
-                close = ui.add(secondary("關閉", ui.available_width())).clicked();
+                close = ui
+                    .add(secondary(tr(en, "關閉", "Close"), ui.available_width()))
+                    .clicked();
             });
         if close || dialog.should_close() {
             self.computers.showing = None;

@@ -3,18 +3,19 @@ use super::*;
 
 impl OpenMyDeskApp {
     pub(crate) fn draw_history(&mut self, ui: &mut Ui) {
+        let en = self.en();
         ui.add_space(8.0);
         let mut clear = false;
-        section_header(ui, "連線紀錄", |ui| {
+        section_header(ui, tr(en, "連線紀錄", "History"), |ui| {
             if self.history.clearing {
-                if ui.add(secondary("取消", 88.0)).clicked() {
+                if ui.add(secondary(tr(en, "取消", "Cancel"), 88.0)).clicked() {
                     self.history.clearing = false;
                 }
-                clear = ui.add(danger("確定清除", 104.0)).clicked();
+                clear = ui.add(danger(tr(en, "確定清除", "Confirm"), 104.0)).clicked();
             } else if ui
                 .add_enabled(
                     !self.history.records.is_empty(),
-                    secondary("清除紀錄", 104.0),
+                    secondary(tr(en, "清除紀錄", "Clear history"), 120.0),
                 )
                 .clicked()
             {
@@ -28,7 +29,10 @@ impl OpenMyDeskApp {
         }
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
-            for (incoming, label) in [(true, "誰連到這台"), (false, "我連過誰")] {
+            for (incoming, label) in [
+                (true, tr(en, "誰連到這台", "Incoming")),
+                (false, tr(en, "我連過誰", "Outgoing")),
+            ] {
                 let selected = self.history.incoming == incoming;
                 let choice = if selected {
                     primary(label, 136.0)
@@ -50,7 +54,11 @@ impl OpenMyDeskApp {
         }
         if self.history.incoming && self.history.wrong_attempts > 0 {
             let count = self.history.wrong_attempts;
-            let text = format!("最近 30 天有 {count} 次密碼輸入錯誤。");
+            let text = if en {
+                format!("{count} wrong password attempts in the last 30 days.")
+            } else {
+                format!("最近 30 天有 {count} 次密碼輸入錯誤。")
+            };
             ui.label(RichText::new(text).color(DANGER));
         }
         ui.add_space(4.0);
@@ -61,9 +69,9 @@ impl OpenMyDeskApp {
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
                 if self.history.incoming {
-                    "還沒有人連線到這台電腦。"
+                    tr(en, "還沒有人連線到這台電腦。", "No one has connected to this computer yet.")
                 } else {
-                    "還沒有從這台電腦連線出去。"
+                    tr(en, "還沒有從這台電腦連線出去。", "No outgoing connections from this computer yet.")
                 },
                 egui::FontId::proportional(15.0),
                 MUTED,
@@ -72,19 +80,23 @@ impl OpenMyDeskApp {
         }
         ui.spacing_mut().item_spacing.y = 8.0;
         for record in &self.history.records {
-            draw_record(ui, record);
+            draw_record(ui, record, en);
         }
         if self.history.incoming {
             note(
                 ui,
-                "名稱和 ID 由對方電腦提供，只能用來辨認，不能當作身分證明。",
+                tr(
+                    en,
+                    "名稱和 ID 由對方電腦提供，只能用來辨認，不能當作身分證明。",
+                    "Names and IDs are reported by the remote computer for recognition only, not as proof of identity.",
+                ),
             );
         }
     }
 }
 
 /// One connection: who, when, and how it went.
-pub(crate) fn draw_record(ui: &mut Ui, record: &Record) {
+pub(crate) fn draw_record(ui: &mut Ui, record: &Record, en: bool) {
     let rect = equal_row(ui, 1, 64.0)[0];
     if !ui.is_rect_visible(rect) {
         return;
@@ -92,40 +104,54 @@ pub(crate) fn draw_record(ui: &mut Ui, record: &Record) {
     paint_card(ui, rect);
     let inner = rect.shrink2(vec2(16.0, 9.0));
     let (result, color) = match record.outcome {
-        Outcome::Waiting => ("等待確認".to_owned(), BUSY),
+        Outcome::Waiting => (tr(en, "等待確認", "Waiting").to_owned(), BUSY),
         Outcome::Connected if record.open => {
             let length = record.connected.map(|start| chrono::Utc::now() - start);
-            (format!("連線中 {}", duration(length)), CONNECTED)
+            (
+                if en {
+                    format!("Connected {}", duration(length))
+                } else {
+                    format!("連線中 {}", duration(length))
+                },
+                CONNECTED,
+            )
         }
         Outcome::Connected => {
             let length = record.connected.zip(record.ended);
             let length = duration(length.map(|(start, end)| end - start));
-            (format!("已連線 {length}"), TEXT)
+            (
+                if en {
+                    format!("Connected {length}")
+                } else {
+                    format!("已連線 {length}")
+                },
+                TEXT,
+            )
         }
-        Outcome::Rejected => ("未獲同意".to_owned(), DANGER),
-        Outcome::Wrong => ("密碼錯誤".to_owned(), DANGER),
-        Outcome::Cancelled => ("未完成".to_owned(), MUTED),
-        Outcome::Failed => ("連線失敗".to_owned(), DANGER),
+        Outcome::Rejected => (tr(en, "未獲同意", "Rejected").to_owned(), DANGER),
+        Outcome::Wrong => (tr(en, "密碼錯誤", "Wrong password").to_owned(), DANGER),
+        Outcome::Cancelled => (tr(en, "未完成", "Cancelled").to_owned(), MUTED),
+        Outcome::Failed => (tr(en, "連線失敗", "Failed").to_owned(), DANGER),
     };
     let id = record.device_id.as_deref().map(group_id);
     let name = match (&id, record.name.is_empty()) {
         (_, false) => record.name.clone(),
         (Some(id), true) => id.clone(),
-        (None, true) => "未提供名稱".to_owned(),
+        (None, true) => tr(en, "未提供名稱", "Unnamed").to_owned(),
     };
     let mut about: Vec<String> = Vec::new();
     about.extend(id.filter(|id| *id != name));
     about.extend(record.address.clone());
     let mut how: Vec<&str> = Vec::new();
     how.extend(record.by_password.map(|password| match password {
-        true => "密碼",
-        false => "現場確認",
+        true => tr(en, "密碼", "Password"),
+        false => tr(en, "現場確認", "Confirmed"),
     }));
     if record.outcome == Outcome::Connected {
         how.push(if record.control {
-            "可操控"
+            tr(en, "可操控", "Control")
         } else {
-            "僅觀看"
+            tr(en, "僅觀看", "View only")
         });
     } else if record.outcome != Outcome::Wrong && !record.reason.is_empty() {
         how.push(&record.reason);
@@ -160,7 +186,11 @@ pub(crate) fn draw_record(ui: &mut Ui, record: &Record) {
         let lower = RichText::new(lower).size(13.0).color(MUTED);
         let lower = column.add(egui::Label::new(lower).truncate());
         if record.outcome == Outcome::Connected && !record.reason.is_empty() {
-            lower.on_hover_text(format!("結束原因：{}", record.reason));
+            lower.on_hover_text(if en {
+                format!("Ended: {}", record.reason)
+            } else {
+                format!("結束原因：{}", record.reason)
+            });
         }
     }
 }
@@ -169,9 +199,28 @@ pub(crate) fn duration(length: Option<chrono::TimeDelta>) -> String {
     let Some(seconds) = length.map(|length| length.num_seconds().max(0)) else {
         return String::new();
     };
+    let en = remotedesk::i18n::current_is_english();
     match (seconds / 3600, seconds / 60 % 60, seconds % 60) {
-        (0, 0, seconds) => format!("{seconds} 秒"),
-        (0, minutes, seconds) => format!("{minutes} 分 {seconds} 秒"),
-        (hours, minutes, _) => format!("{hours} 小時 {minutes} 分"),
+        (0, 0, seconds) => {
+            if en {
+                format!("{seconds}s")
+            } else {
+                format!("{seconds} 秒")
+            }
+        }
+        (0, minutes, seconds) => {
+            if en {
+                format!("{minutes}m {seconds}s")
+            } else {
+                format!("{minutes} 分 {seconds} 秒")
+            }
+        }
+        (hours, minutes, _) => {
+            if en {
+                format!("{hours}h {minutes}m")
+            } else {
+                format!("{hours} 小時 {minutes} 分")
+            }
+        }
     }
 }

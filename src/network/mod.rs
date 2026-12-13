@@ -6,6 +6,7 @@ pub mod host;
 pub mod lan;
 pub mod p2p;
 pub mod protocol;
+pub mod receive;
 pub mod relay;
 pub mod share;
 pub mod stun;
