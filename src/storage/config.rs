@@ -29,6 +29,10 @@ pub struct AppConfig {
     pub discoverable: bool,
     /// Whether Windows was asked for permission to take over Remote Desktop.
     pub take_over_asked: bool,
+    /// Automatically lock the workstation when a remote session ends.
+    pub lock_on_disconnect: bool,
+    /// Stream system audio to viewers when hosting.
+    pub share_audio: bool,
 }
 
 impl Default for AppConfig {
@@ -47,6 +51,8 @@ impl Default for AppConfig {
             login_start_initialized: false,
             discoverable: true,
             take_over_asked: false,
+            lock_on_disconnect: false,
+            share_audio: true,
         }
     }
 }

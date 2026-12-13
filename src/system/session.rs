@@ -66,6 +66,12 @@ pub fn in_remote_desktop() -> bool {
     }
 }
 
+/// Locks the Windows workstation so the physical screen requires sign-in.
+pub fn lock_workstation() -> Result<()> {
+    unsafe { windows::Win32::System::Shutdown::LockWorkStation() }
+        .context("無法鎖定電腦螢幕")
+}
+
 /// Other systems have to allow being seen and controlled first.
 pub fn obstacle() -> Option<(&'static str, bool)> {
     None

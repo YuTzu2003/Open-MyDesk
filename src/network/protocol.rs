@@ -160,6 +160,10 @@ pub enum SecurePayload {
         sequence: u32,
     },
     KeyframeRequest,
+    /// Immediately lock the host computer's screen (requires control).
+    LockScreen,
+    /// Ask the host to lock its screen when this session ends (requires control).
+    SetLockOnDisconnect(bool),
 }
 
 #[derive(Debug, Copy, Clone, Serialize, Deserialize)]

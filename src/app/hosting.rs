@@ -67,6 +67,7 @@ impl RemoteDeskApp {
         if !self.capture_worker_started {
             self.capture_worker_started = true;
             self.host_media.start_capture();
+            self.host_media.start_audio();
         }
     }
 
@@ -386,6 +387,7 @@ impl RemoteDeskApp {
             in_remote_desktop: in_remote_desktop(),
             screen_lost: None,
             taking_over: false,
+            lock_on_disconnect: false,
         });
         self.send_host_control(ClientMessage::Respond {
             session_id: offer.session_id.clone(),
@@ -491,6 +493,22 @@ impl RemoteDeskApp {
                     session_id: session_id.to_owned(),
                 });
             }
+            Some(SecurePayload::LockScreen) => {
+                if self.host_session.as_ref().is_some_and(|s| {
+                    s.session_id == session_id && s.authenticated && s.allow_control
+                }) {
+                    let _ = remotedesk::session::lock_workstation();
+                }
+            }
+            Some(SecurePayload::SetLockOnDisconnect(enabled)) => {
+                if let Some(session) = self
+                    .host_session
+                    .as_mut()
+                    .filter(|s| s.session_id == session_id && s.authenticated && s.allow_control)
+                {
+                    session.lock_on_disconnect = enabled;
+                }
+            }
             Some(_) => {}
             None => {
                 self.send_host_control(ClientMessage::CloseSession {
@@ -580,6 +598,11 @@ impl RemoteDeskApp {
         lock(&self.host_media.session).take_if(|id| *id == session.session_id);
         self.clear_crypto(&session.session_id);
         self.log_ended_session(session, result);
+        if (self.config.lock_on_disconnect || session.lock_on_disconnect)
+            && self.host_session.is_none()
+        {
+            let _ = remotedesk::session::lock_workstation();
+        }
     }
 
     pub(crate) fn log_ended_session(&mut self, session: &HostSession, result: &str) {

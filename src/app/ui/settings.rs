@@ -172,6 +172,15 @@ impl RemoteDeskApp {
                 self.save_config();
             }
         });
+        row(ui, "自動鎖定", |ui| {
+            let text = "遠端連線結束後自動鎖定這台電腦的螢幕";
+            if ui
+                .checkbox(&mut self.config.lock_on_disconnect, text)
+                .changed()
+            {
+                self.save_config();
+            }
+        });
         row(ui, "永久密碼", |ui| {
             dot(ui, if configured { ONLINE } else { DANGER });
             ui.label(if configured {
@@ -251,6 +260,15 @@ impl RemoteDeskApp {
             *lock(&self.host_media.settings) = settings;
             self.save_config();
         }
+        row(ui, "系統音訊", |ui| {
+            let text = "連線時傳送這台電腦的系統聲音";
+            if ui.checkbox(&mut self.config.share_audio, text).changed() {
+                self.host_media
+                    .share_audio
+                    .store(self.config.share_audio, std::sync::atomic::Ordering::Relaxed);
+                self.save_config();
+            }
+        });
         bullets(
             ui,
             &[

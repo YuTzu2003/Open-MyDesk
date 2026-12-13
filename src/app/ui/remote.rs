@@ -10,6 +10,10 @@ pub(crate) enum Icon {
     Traffic,
     Computer,
     Keyboard,
+    Audio,
+    Record,
+    AutoLock,
+    LockNow,
 }
 
 impl RemoteDeskApp {
@@ -156,6 +160,61 @@ impl RemoteDeskApp {
                     && bar_icon(ui, Icon::Keyboard, bare, hint).clicked()
                 {
                     self.use_bare_keys(!bare);
+                }
+                if let Some(err) = lock(&self.viewer.recording_error).take() {
+                    self.notice = format!("錄影中斷：{err}");
+                }
+                let recording = self.viewer.is_recording();
+                let rec_hint = if recording {
+                    "停止螢幕錄影並儲存 MP4"
+                } else {
+                    "開始螢幕錄影（儲存為 MP4）"
+                };
+                if bar_icon(ui, Icon::Record, recording, rec_hint).clicked() {
+                    if recording {
+                        if let Some(res) = self.viewer.stop_recording() {
+                            match res {
+                                Ok(path) => self.notice = format!("已儲存錄影：{}", path.display()),
+                                Err(err) => self.notice = format!("儲存錄影失敗：{err:#}"),
+                            }
+                        }
+                    } else {
+                        let fallback = AppConfig::data_dir().ok();
+                        match self.viewer.start_recording(fallback.as_deref()) {
+                            Ok(path) => self.notice = format!("開始錄影：{}", path.display()),
+                            Err(err) => self.notice = format!("無法開始錄影：{err:#}"),
+                        }
+                    }
+                }
+                let audio_on = !self.audio_muted;
+                let audio_hint = if audio_on {
+                    "遠端音訊開啟中（按一下靜音）"
+                } else {
+                    "遠端音訊已靜音（按一下開啟）"
+                };
+                if bar_icon(ui, Icon::Audio, audio_on, audio_hint).clicked() {
+                    self.audio_muted = !self.audio_muted;
+                    self.viewer.set_audio_muted(self.audio_muted);
+                }
+                if self.controller_allow_control {
+                    let auto_lock = self.lock_remote_on_disconnect;
+                    let auto_hint = if auto_lock {
+                        "已啟用：中斷連線後自動鎖定對方螢幕"
+                    } else {
+                        "中斷連線後自動鎖定對方螢幕"
+                    };
+                    if bar_icon(ui, Icon::AutoLock, auto_lock, auto_hint).clicked() {
+                        let next = !auto_lock;
+                        self.lock_remote_on_disconnect = next;
+                        self.send_controller_payload(
+                            &remotedesk::protocol::SecurePayload::SetLockOnDisconnect(next),
+                        );
+                    }
+                    if bar_icon(ui, Icon::LockNow, false, "立即鎖定對方電腦螢幕").clicked() {
+                        self.send_controller_payload(
+                            &remotedesk::protocol::SecurePayload::LockScreen,
+                        );
+                    }
                 }
             });
         });
@@ -341,20 +400,25 @@ impl RemoteDeskApp {
                     true if !self.remote_focus => memory.surrender_focus(id),
                     _ => {}
                 });
-                ui.put(
-                    ime_rect,
-                    egui::TextEdit::singleline(&mut self.local_ime_text)
-                        .id(id)
-                        .return_key(None)
-                        .event_filter(egui::EventFilter {
-                            tab: true,
-                            horizontal_arrows: true,
-                            vertical_arrows: true,
-                            escape: true,
-                        })
-                        .frame(Frame::NONE)
-                        .text_color(egui::Color32::TRANSPARENT),
-                );
+                ui.scope(|ui| {
+                    // The IME target needs focus, but its insertion caret must not
+                    // be painted over the remote desktop after every click.
+                    ui.visuals_mut().text_cursor.stroke = egui::Stroke::NONE;
+                    ui.put(
+                        ime_rect,
+                        egui::TextEdit::singleline(&mut self.local_ime_text)
+                            .id(id)
+                            .return_key(None)
+                            .event_filter(egui::EventFilter {
+                                tab: true,
+                                horizontal_arrows: true,
+                                vertical_arrows: true,
+                                escape: true,
+                            })
+                            .frame(Frame::NONE)
+                            .text_color(egui::Color32::TRANSPARENT),
+                    );
+                });
                 if self.bare_keys {
                     // Nothing is composed here.
                     ui.output_mut(|output| output.ime = None);
@@ -493,6 +557,45 @@ pub(crate) fn bar_button(
             painter.rect_stroke(screen, 1.5, stroke, egui::StrokeKind::Middle);
             let foot = center.y + 7.0;
             painter.hline(center.x - 5.0..=center.x + 5.0, foot, stroke);
+        }
+        Icon::Audio => {
+            let box_rect = Rect::from_center_size(center - vec2(4.0, 0.0), vec2(5.0, 6.0));
+            painter.rect_filled(box_rect, 1.0, color);
+            let cone = [
+                center + vec2(-2.0, -3.0),
+                center + vec2(3.0, -6.0),
+                center + vec2(3.0, 6.0),
+                center + vec2(-2.0, 3.0),
+            ];
+            painter.add(egui::Shape::convex_polygon(
+                cone.to_vec(),
+                color,
+                Stroke::NONE,
+            ));
+            if on {
+                painter.line_segment([center + vec2(6.0, -3.0), center + vec2(6.0, 3.0)], stroke);
+                painter.line_segment([center + vec2(9.0, -5.0), center + vec2(9.0, 5.0)], stroke);
+            } else {
+                painter.line_segment(
+                    [center + vec2(5.0, -4.0), center + vec2(10.0, 4.0)],
+                    Stroke::new(1.8, DANGER),
+                );
+            }
+        }
+        Icon::Record => {
+            let outer = 7.0;
+            painter.circle_stroke(center, outer, stroke);
+            let dot_color = if on { DANGER } else { color };
+            painter.circle_filled(center, 4.0, dot_color);
+        }
+        Icon::AutoLock | Icon::LockNow => {
+            let body = Rect::from_center_size(center + vec2(0.0, 2.5), vec2(12.0, 9.0));
+            painter.rect_stroke(body, 2.0, stroke, egui::StrokeKind::Middle);
+            let shackle = Rect::from_center_size(center - vec2(0.0, 4.0), vec2(7.0, 6.0));
+            painter.rect_stroke(shackle, 3.5, stroke, egui::StrokeKind::Middle);
+            if matches!(icon, Icon::AutoLock) {
+                painter.circle_filled(center + vec2(0.0, 2.5), 1.8, color);
+            }
         }
     }
     response

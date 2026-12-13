@@ -1,5 +1,6 @@
 //! Open-MyDesk: the parts that the desktop app and the coordination server are
 //! made of. The app itself is in `app`, the server in `bin/server.rs`.
+pub mod audio;
 pub mod network;
 pub mod storage;
 pub mod system;

@@ -241,6 +241,8 @@ struct HostSession {
     screen_lost: Option<Instant>,
     /// It is ending Windows Remote Desktop at the moment.
     taking_over: bool,
+    /// Whether the controller asked to lock this computer on disconnect.
+    lock_on_disconnect: bool,
 }
 
 const REMOTE_DESKTOP_REASON: &str = "對方電腦正由 Windows 遠端桌面使用，連線已中斷";
@@ -353,6 +355,8 @@ struct RemoteDeskApp {
     /// What the frame of the window was told to look like.
     window_theme: Option<egui::SystemTheme>,
     show_traffic: bool,
+    audio_muted: bool,
+    lock_remote_on_disconnect: bool,
     traffic: Traffic,
     new_password: String,
     confirm_password: String,
@@ -395,6 +399,9 @@ impl RemoteDeskApp {
             video_settings(&config),
             config.jpeg_quality,
         );
+        host_media
+            .share_audio
+            .store(config.share_audio, Ordering::Relaxed);
         Self {
             ctx,
             computers: ComputersUi::new(),
@@ -476,6 +483,8 @@ impl RemoteDeskApp {
             bar_shown: false,
             window_theme: None,
             show_traffic: true,
+            audio_muted: false,
+            lock_remote_on_disconnect: false,
             traffic: Traffic::default(),
             new_password: String::new(),
             confirm_password: String::new(),

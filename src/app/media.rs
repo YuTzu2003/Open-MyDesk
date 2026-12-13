@@ -24,13 +24,16 @@ use image as capture_image;
 #[cfg(unix)]
 use remotedesk::keycodes;
 use remotedesk::{
+    audio::{AudioCapture, AudioPlayer},
     client::{ClientHandle, NetEvent, Outbound},
     protocol::{InputAction, MouseButton, SecurePayload, encode_relay_frame, split_relay_frame},
     session::screen_available,
     share::{self, Share},
     video::{
         BrokenEncoder, CursorShape, Decoder, MediaMessage, Picture, ScreenEncoder, VideoSettings,
-        blocked_message, cursor_message, cursor_shape_message, video_message,
+        audio_message, blocked_message, cursor_message, cursor_shape_message,
+        recorder::{ScreenRecorder, default_recording_path, rgba_to_nv12},
+        video_message,
     },
 };
 #[cfg(not(target_os = "linux"))]
@@ -160,6 +163,8 @@ pub struct HostMedia {
     problem: Mutex<String>,
     /// The session and the text it was told last.
     told: Mutex<(String, String)>,
+    /// Whether system audio should be captured and sent to the active viewer.
+    pub share_audio: AtomicBool,
 }
 
 impl HostMedia {
@@ -187,6 +192,7 @@ impl HostMedia {
             jpeg_acknowledged: Mutex::default(),
             problem: Mutex::new("對方沒有使用影片".to_owned()),
             told: Mutex::default(),
+            share_audio: AtomicBool::new(true),
         })
     }
 
@@ -228,6 +234,44 @@ impl HostMedia {
             opened => return Some(AppEvent::Payload(session.to_owned(), opened.ok())),
         }
         None
+    }
+
+    /// Streams system audio while a session is active and `share_audio` is enabled.
+    pub fn start_audio(self: &Arc<Self>) {
+        let this = self.clone();
+        let _ = thread::Builder::new()
+            .name("remotedesk-audio-guard".to_owned())
+            .spawn(move || {
+                let mut capture: Option<AudioCapture> = None;
+                while !this.shutdown.load(Ordering::Relaxed) {
+                    let active = lock(&this.session).is_some()
+                        && lock(&this.outbound).is_some()
+                        && this.share_audio.load(Ordering::Relaxed);
+                    if active && capture.is_none() {
+                        let media = this.clone();
+                        match AudioCapture::start(move |rate, ch, pcm| {
+                            if !media.share_audio.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            let session = lock(&media.session).clone();
+                            let outbound = lock(&media.outbound).clone();
+                            if let (Some(session), Some(outbound)) = (session, outbound) {
+                                let msg = audio_message(rate, ch, pcm);
+                                send(&media.crypto, &outbound, &session, &msg);
+                            }
+                        }) {
+                            Ok(cap) => capture = Some(cap),
+                            Err(err) => {
+                                tracing::warn!("audio capture unavailable: {err:#}");
+                                thread::sleep(Duration::from_secs(5));
+                            }
+                        }
+                    } else if !active && capture.is_some() {
+                        capture = None;
+                    }
+                    thread::sleep(Duration::from_millis(200));
+                }
+            });
     }
 
     /// Keeps the screen coming: a driver that hangs or a thread that dies is
@@ -797,9 +841,47 @@ pub struct ViewerMedia {
     pub received: AtomicU64,
     /// Set once this computer is known to decode video.
     pub can_decode: AtomicBool,
+    pub audio: Mutex<Option<AudioPlayer>>,
+    pub audio_muted: AtomicBool,
+    pub recorder: Mutex<Option<ScreenRecorder>>,
+    pub recording_error: Mutex<Option<String>>,
 }
 
 impl ViewerMedia {
+    pub fn set_audio_muted(&self, muted: bool) {
+        self.audio_muted.store(muted, Ordering::Relaxed);
+        if let Some(player) = lock(&self.audio).as_ref() {
+            player.set_muted(muted);
+        }
+    }
+
+    pub fn is_recording(&self) -> bool {
+        lock(&self.recorder).is_some()
+    }
+
+    pub fn start_recording(
+        &self,
+        fallback_dir: Option<&std::path::Path>,
+    ) -> anyhow::Result<std::path::PathBuf> {
+        let screen = lock(&self.screen);
+        let (w, h) = if screen.size.0 >= 2 && screen.size.1 >= 2 {
+            screen.size
+        } else if screen.desktop.0 >= 2 && screen.desktop.1 >= 2 {
+            (screen.desktop.0 as usize, screen.desktop.1 as usize)
+        } else {
+            (1280, 720)
+        };
+        drop(screen);
+        let path = default_recording_path(fallback_dir)?;
+        let rec = ScreenRecorder::start(path.clone(), w, h)?;
+        *lock(&self.recording_error) = None;
+        *lock(&self.recorder) = Some(rec);
+        Ok(path)
+    }
+
+    pub fn stop_recording(&self) -> Option<anyhow::Result<std::path::PathBuf>> {
+        lock(&self.recorder).take().map(|rec| rec.finish())
+    }
     pub fn attach(
         self: &Arc<Self>,
         client: ClientHandle,
@@ -914,6 +996,13 @@ impl ViewerMedia {
                                 screen.jpeg = None;
                                 screen.video = true;
                                 screen.arrived();
+                                if let Some(rec) = lock(&this.recorder).as_mut()
+                                    && let Err(err) =
+                                        rec.write_nv12(size.0, size.1, &spare.luma, &spare.chroma)
+                                {
+                                    *lock(&this.recording_error) = Some(format!("{err:#}"));
+                                    *lock(&this.recorder) = None;
+                                }
                                 // Reuses the buffers of a picture never shown.
                                 let full = std::mem::take(&mut spare);
                                 spare = screen.picture.replace(full).unwrap_or_default();
@@ -944,6 +1033,27 @@ impl ViewerMedia {
                     MediaMessage::Blocked(blocked) => {
                         lock(&this.screen).blocked = blocked;
                     }
+                    MediaMessage::Audio {
+                        sample_rate,
+                        channels,
+                        pcm,
+                    } => {
+                        if !this.audio_muted.load(Ordering::Relaxed) {
+                            let mut slot = lock(&this.audio);
+                            if slot.is_none() {
+                                match AudioPlayer::start() {
+                                    Ok(player) => *slot = Some(player),
+                                    Err(err) => {
+                                        tracing::warn!("audio playback unavailable: {err:#}");
+                                    }
+                                }
+                            }
+                            if let Some(player) = slot.as_ref() {
+                                player.push_pcm_bytes(sample_rate, channels, pcm);
+                            }
+                        }
+                        return None;
+                    }
                 }
                 repaint.request_repaint();
                 None
@@ -965,6 +1075,14 @@ impl ViewerMedia {
             screen.jpeg = Some(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()));
             screen.video = false;
             screen.arrived();
+            drop(screen);
+            if let Some(rec) = lock(&self.recorder).as_mut() {
+                let (w, h, luma, chroma) = rgba_to_nv12(size[0], size[1], rgba.as_raw());
+                if let Err(err) = rec.write_nv12(w, h, &luma, &chroma) {
+                    *lock(&self.recording_error) = Some(format!("{err:#}"));
+                    *lock(&self.recorder) = None;
+                }
+            }
         }
     }
 }

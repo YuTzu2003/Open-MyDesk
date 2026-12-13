@@ -665,6 +665,7 @@ fn hosted(id: &str, started: bool) -> HostSession {
         in_remote_desktop: false,
         screen_lost: None,
         taking_over: false,
+        lock_on_disconnect: false,
     }
 }
 
@@ -860,4 +861,31 @@ fn keyboard_stays_local_outside_the_picture_or_window() {
     let sent = viewer.frame(vec![Event::WindowFocused(false)]);
     assert_eq!(sent, [key_sent(0x0D, false)]);
     assert!(viewer.frame(typed()).is_empty());
+}
+
+#[test]
+fn controller_can_toggle_lock_on_disconnect_when_allowed() {
+    let mut viewer = hosting(hosted("s1", true));
+    viewer
+        .app
+        .handle_host_payload("s1", Some(SecurePayload::SetLockOnDisconnect(true)));
+    assert!(
+        viewer
+            .app
+            .host_session
+            .as_ref()
+            .unwrap()
+            .lock_on_disconnect
+    );
+    viewer
+        .app
+        .handle_host_payload("s1", Some(SecurePayload::SetLockOnDisconnect(false)));
+    assert!(
+        !viewer
+            .app
+            .host_session
+            .as_ref()
+            .unwrap()
+            .lock_on_disconnect
+    );
 }

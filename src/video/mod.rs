@@ -111,12 +111,14 @@ mod backend;
 #[cfg(unix)]
 #[path = "unix.rs"]
 mod backend;
+pub mod recorder;
 pub use backend::{Decoder, ScreenEncoder};
 
 const VIDEO: u8 = 1;
 const CURSOR: u8 = 2;
 const CURSOR_SHAPE: u8 = 3;
 const BLOCKED: u8 = 4;
+const AUDIO: u8 = 5;
 
 pub enum MediaMessage<'a> {
     Video {
@@ -130,6 +132,12 @@ pub enum MediaMessage<'a> {
     CursorShape(CursorShape),
     /// Whether the host is at its lock screen or an administrator prompt.
     Blocked(bool),
+    /// Interleaved little-endian i16 PCM audio frames.
+    Audio {
+        sample_rate: u32,
+        channels: u8,
+        pcm: &'a [u8],
+    },
 }
 
 pub fn video_message(
@@ -169,6 +177,17 @@ pub fn cursor_shape_message(shape: &CursorShape) -> Vec<u8> {
 /// Viewers from before this message existed ignore it.
 pub fn blocked_message(blocked: bool) -> Vec<u8> {
     vec![BLOCKED, blocked as u8]
+}
+
+pub fn audio_message(sample_rate: u32, channels: u8, pcm: &[i16]) -> Vec<u8> {
+    let mut message = Vec::with_capacity(6 + pcm.len() * 2);
+    message.push(AUDIO);
+    message.extend(sample_rate.to_be_bytes());
+    message.push(channels);
+    for &sample in pcm {
+        message.extend(sample.to_le_bytes());
+    }
+    message
 }
 
 impl<'a> MediaMessage<'a> {
@@ -217,6 +236,23 @@ impl<'a> MediaMessage<'a> {
                 [reason] => Some(Self::Blocked(*reason != 0)),
                 _ => None,
             },
+            AUDIO => {
+                let sample_rate = u32_at(body, 0)?;
+                let channels = *body.get(4)?;
+                let pcm = body.get(5..)?;
+                if sample_rate == 0
+                    || !(1..=2).contains(&channels)
+                    || pcm.is_empty()
+                    || pcm.len() % (channels as usize * 2) != 0
+                {
+                    return None;
+                }
+                Some(Self::Audio {
+                    sample_rate,
+                    channels,
+                    pcm,
+                })
+            }
             _ => None,
         }
     }
@@ -271,6 +307,16 @@ mod tests {
                 Some(MediaMessage::Blocked(r)) if r == reason
             ));
         }
+        let pcm = [100i16, -100, 300, -300];
+        let audio_msg = audio_message(48000, 2, &pcm);
+        assert!(matches!(
+            MediaMessage::parse(&audio_msg),
+            Some(MediaMessage::Audio {
+                sample_rate: 48000,
+                channels: 2,
+                pcm: raw,
+            }) if raw.len() == 8
+        ));
         let shape = CursorShape {
             width: 2,
             height: 1,

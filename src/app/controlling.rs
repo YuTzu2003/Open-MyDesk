@@ -119,6 +119,14 @@ impl RemoteDeskApp {
     }
 
     pub(crate) fn stop_controller(&mut self) {
+        if let Some(result) = self.viewer.stop_recording() {
+            match result {
+                Ok(path) => self.notice = format!("已儲存錄影：{}", path.display()),
+                Err(error) => self.notice = format!("儲存錄影失敗：{error:#}"),
+            }
+        }
+        *lock(&self.viewer.audio) = None;
+        self.lock_remote_on_disconnect = false;
         self.end_attempt(Outcome::Cancelled, "由這台電腦中斷");
         self.release_controller_inputs();
         self.leave_share();
@@ -521,6 +529,14 @@ impl RemoteDeskApp {
     pub(crate) fn send_controller_control(&self, message: ClientMessage) {
         if let Some(client) = &self.controller_client {
             let _ = client.outbound.send(Outbound::Control(message));
+        }
+    }
+
+    pub(crate) fn send_controller_payload(&self, payload: &SecurePayload) {
+        if let (Some(session_id), Some(client)) =
+            (&self.controller_session_id, &self.controller_client)
+        {
+            crate::media::send_payload(&self.crypto, &client.outbound, session_id, payload);
         }
     }
 

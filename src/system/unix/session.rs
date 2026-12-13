@@ -17,6 +17,36 @@ pub fn in_remote_desktop() -> bool {
     false
 }
 
+/// Best-effort screen lock on macOS and Linux.
+pub fn lock_workstation() -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("pmset")
+            .arg("displaysleepnow")
+            .status()
+            .context("unable to run pmset")?;
+        if status.success() {
+            return Ok(());
+        }
+        bail!("pmset exited with {status}");
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        for (cmd, args) in [
+            ("loginctl", ["lock-session"].as_slice()),
+            ("xdg-screensaver", ["lock"].as_slice()),
+            ("dm-tool", ["lock"].as_slice()),
+        ] {
+            if let Ok(status) = std::process::Command::new(cmd).args(args).status()
+                && status.success()
+            {
+                return Ok(());
+            }
+        }
+        bail!("no screen locker succeeded")
+    }
+}
+
 /// Starts the app without its window in the way.
 pub const BACKGROUND: &str = "--background";
 
