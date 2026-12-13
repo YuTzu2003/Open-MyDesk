@@ -168,8 +168,7 @@ pub(crate) fn embedded(ui: &Ui, name: &'static str, picture: &[u8]) -> egui::Tex
         let size = [image.width() as usize, image.height() as usize];
         let image = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
         // The picture is far larger than it is shown.
-        let options =
-            egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
+        let options = egui::TextureOptions::LINEAR;
         let texture = ui.ctx().load_texture(name, image, options);
         ui.ctx()
             .data_mut(|data| data.insert_temp(id, texture.clone()));
