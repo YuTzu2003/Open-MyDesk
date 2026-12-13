@@ -59,7 +59,9 @@ impl OpenMyDeskApp {
             dot(ui, self.host_color());
             ui.label(RichText::new(&self.config.display_name).size(25.0).strong());
             // A long message must not make the page wider than the window.
-            ui.add(egui::Label::new(RichText::new(&self.host_status).color(MUTED)).truncate());
+            if self.host_status != "在線（僅限區域網路）" {
+                ui.add(egui::Label::new(RichText::new(&self.host_status).color(MUTED)).truncate());
+            }
         });
         ui.add_space(16.0);
         let rect = equal_row(ui, 1, 162.0)[0];

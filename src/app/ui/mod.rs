@@ -165,6 +165,13 @@ impl OpenMyDeskApp {
                         self.page = page;
                     }
                 }
+                if ui
+                    .add_sized([ui.available_width(), 40.0], primary(if en { "Receive files" } else { "接收檔案" }, 0.0))
+                    .on_hover_text(if en { "Scan the QR code to send files to this computer" } else { "用手機掃 QR Code，把檔案傳到這台電腦" })
+                    .clicked()
+                {
+                    self.receiving = true;
+                }
                 ui.add_space(22.0);
                 if ui
                     .add_sized(
@@ -174,14 +181,6 @@ impl OpenMyDeskApp {
                     .clicked()
                 {
                     self.page = Page::Settings;
-                }
-                ui.add_space(22.0);
-                if ui
-                    .add_sized([ui.available_width(), 40.0], primary(if en { "Receive files" } else { "接收檔案" }, 0.0))
-                    .on_hover_text(if en { "Scan the QR code to send files to this computer" } else { "用手機掃 QR Code，把檔案傳到這台電腦" })
-                    .clicked()
-                {
-                    self.receiving = true;
                 }
             });
     }
@@ -226,7 +225,9 @@ impl OpenMyDeskApp {
                 ui.set_height(32.0);
                 ui.spacing_mut().item_spacing.x = 8.0;
                 dot(ui, self.host_color());
-                ui.label(RichText::new(&self.host_status).small().color(MUTED));
+                if self.host_status != "在線（僅限區域網路）" {
+                    ui.label(RichText::new(&self.host_status).small().color(MUTED));
+                }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if !self.notice.is_empty() {
                         ui.add(
