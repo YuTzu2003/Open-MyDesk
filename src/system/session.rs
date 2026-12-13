@@ -66,6 +66,13 @@ pub fn in_remote_desktop() -> bool {
     }
 }
 
+/// Other systems have to allow being seen and controlled first.
+pub fn obstacle() -> Option<(&'static str, bool)> {
+    None
+}
+
+pub fn ask_permission() {}
+
 /// Starts the app without its window.
 pub const BACKGROUND: &str = "--background";
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
@@ -76,8 +83,8 @@ fn run_command() -> Result<String> {
     Ok(format!("\"{}\" {BACKGROUND}", program.display()))
 }
 
-/// Whether this copy of the app starts when the user signs in to Windows.
-pub fn starts_with_windows() -> bool {
+/// Whether this copy of the app starts when the user signs in.
+pub fn starts_at_login() -> bool {
     let mut text = [0u16; 1024];
     let mut size = size_of_val(&text) as u32;
     let found = unsafe {
@@ -96,7 +103,7 @@ pub fn starts_with_windows() -> bool {
         && run_command().is_ok_and(|command| String::from_utf16_lossy(&text[..length]) == command)
 }
 
-pub fn set_start_with_windows(enabled: bool) -> Result<()> {
+pub fn set_start_at_login(enabled: bool) -> Result<()> {
     unsafe {
         if enabled {
             let command = HSTRING::from(run_command()?);
@@ -111,7 +118,7 @@ pub fn set_start_with_windows(enabled: bool) -> Result<()> {
                 bytes as u32,
             )
             .ok()?;
-        } else if starts_with_windows() {
+        } else if starts_at_login() {
             RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_NAME).ok()?;
         }
     }
@@ -320,11 +327,11 @@ mod tests {
     #[test]
     #[ignore = "changes what starts with Windows for a moment"]
     fn windows_starts_the_app_when_asked_to() {
-        assert!(!starts_with_windows());
-        set_start_with_windows(true).unwrap();
-        let enabled = starts_with_windows();
-        set_start_with_windows(false).unwrap();
-        assert!(enabled && !starts_with_windows());
+        assert!(!starts_at_login());
+        set_start_at_login(true).unwrap();
+        let enabled = starts_at_login();
+        set_start_at_login(false).unwrap();
+        assert!(enabled && !starts_at_login());
     }
 
     #[test]

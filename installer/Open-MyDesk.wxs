@@ -8,10 +8,10 @@
   settings and logs in %APPDATA%\RemoteDesk (writable even though the program
   files are not), so every Windows user on the machine gets an independent
   database. For a self-contained copy-anywhere install, use the portable ZIP
-  (scripts\make-portable.ps1) instead of this MSI.
+  (scripts\build-windows.ps1) instead of this MSI.
 
-  Build:  scripts\build-msi.ps1   (see that script for the one-time
-          "dotnet tool install --global wix" prerequisite).
+  Build:  scripts\build-windows.ps1 -Package msi   (see that script for the one-time
+          global WiX tool prerequisite).
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package
@@ -64,6 +64,11 @@
                     Target="[INSTALLFOLDER]Open-MyDesk-Server.exe"
                     WorkingDirectory="INSTALLFOLDER" />
           <RemoveFolder Id="RemoveAppShortcutFolder" On="uninstall" />
+          <RegistryValue Root="HKCU"
+                         Key="Software\Microsoft\Windows\CurrentVersion\Run"
+                         Name="Open-MyDesk"
+                         Type="string"
+                         Value="&quot;[INSTALLFOLDER]Open-MyDesk.exe&quot; --background" />
           <RegistryValue Root="HKCU"
                          Key="Software\Open-MyDesk"
                          Name="installed"

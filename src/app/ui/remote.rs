@@ -1,0 +1,519 @@
+//! The screen of the other computer, with a slim bar above it.
+use super::*;
+
+#[derive(Clone, Copy)]
+pub(crate) enum Icon {
+    Close,
+    Copy,
+    Fullscreen,
+    ActualSize,
+    Traffic,
+    Computer,
+    Keyboard,
+}
+
+impl RemoteDeskApp {
+    pub(crate) fn draw_session(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        self.session_bar = None;
+        if !self.fullscreen {
+            Panel::top("session-bar")
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(Frame::new().fill(SESSION_BAR))
+                .show(ui, |ui| self.draw_session_bar(ui, ctx));
+        }
+        let blocked = lock(&self.viewer.screen).blocked;
+        if blocked {
+            bar(Panel::top("session-blocked"), RAISED, 10).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.set_height(CONTROL_HEIGHT);
+                    dot(ui, BUSY);
+                    ui.label("對方電腦停在鎖定畫面或系統管理員確認視窗，解除後即可繼續操控。");
+                });
+            });
+        }
+        self.remote_rect = None;
+        egui::CentralPanel::default()
+            .frame(Frame::new().fill(Color32::BLACK))
+            .show(ui, |ui| {
+                let area = ui.max_rect();
+                self.draw_remote_screen(ui, ctx);
+                self.draw_traffic(ui, area);
+            });
+        if self.fullscreen {
+            self.draw_floating_bar(ctx);
+        }
+        self.forward_controller_input(ctx);
+    }
+
+    /// One slim line above the picture: which computer it is, and its controls.
+    pub(crate) fn draw_session_bar(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let height = 44.0;
+        ui.horizontal(|ui| {
+            ui.set_height(height);
+            ui.spacing_mut().item_spacing.x = 0.0;
+            // Which computer it is, with the way out beside it.
+            let name = self.computer_name(&self.controller_target);
+            let name = name.unwrap_or_else(|| "遠端電腦".to_owned());
+            let white = Color32::from_gray(245);
+            let mut job =
+                egui::text::LayoutJob::simple_singleline(name, bold(ui.ctx(), 17.0), white);
+            job.wrap = egui::text::TextWrapping::truncate_at_width(220.0);
+            let galley = ui.painter().layout_job(job);
+            let size = vec2(galley.size().x + 82.0, height);
+            let (tab, _) = ui.allocate_exact_size(size, Sense::hover());
+            let pill = tab.shrink2(vec2(4.0, 4.0));
+            ui.painter().rect_filled(pill, 8.0, SESSION_TAB);
+            ui.painter()
+                .circle_filled(tab.left_center() + vec2(20.0, 0.0), 5.0, ONLINE);
+            let start = tab.left_center() + vec2(34.0, -galley.size().y / 2.0);
+            ui.painter().galley(start, galley, white);
+            let close =
+                Rect::from_center_size(tab.right_center() - vec2(22.0, 0.0), vec2(26.0, 26.0));
+            if bar_button(ui, close, Icon::Close, false, "中斷連線").clicked() {
+                self.stop_controller();
+            }
+
+            // Its ID, like the address of a page.
+            ui.add_space(8.0);
+            let (field, _) = ui.allocate_exact_size(vec2(206.0, height), Sense::hover());
+            let field = field.shrink2(vec2(0.0, 7.0));
+            let edge = Stroke::new(1.0, Color32::from_gray(88));
+            let fill = Color32::from_rgb(18, 19, 21);
+            ui.painter()
+                .rect(field, 6.0, fill, edge, egui::StrokeKind::Inside);
+            ui.painter().text(
+                field.left_center() + vec2(12.0, 0.0),
+                egui::Align2::LEFT_CENTER,
+                group_id(&self.controller_target),
+                egui::FontId::proportional(15.0),
+                white,
+            );
+            let copy =
+                Rect::from_center_size(field.right_center() - vec2(17.0, 0.0), vec2(26.0, 24.0));
+            if bar_button(ui, copy, Icon::Copy, false, "複製 ID").clicked() {
+                ui.ctx().copy_text(self.controller_target.clone());
+            }
+
+            // For how long.
+            if let Some(start) = self.controller_started_at {
+                ui.add_space(16.0);
+                let (clock, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                let stroke = Stroke::new(1.5, Color32::from_gray(190));
+                let center = clock.center();
+                ui.painter().circle_stroke(center, 7.0, stroke);
+                for hand in [vec2(0.0, -4.5), vec2(3.5, 0.0)] {
+                    ui.painter().line_segment([center, center + hand], stroke);
+                }
+                ui.add_space(7.0);
+                let text = format!("已連線 {}", clock_time(start.elapsed().as_secs()));
+                ui.label(
+                    RichText::new(text)
+                        .size(14.0)
+                        .color(Color32::from_gray(215)),
+                );
+                ui.ctx().request_repaint_after(Duration::from_secs(1));
+            }
+            if !self.controller_allow_control {
+                ui.add_space(12.0);
+                ui.label(RichText::new("僅觀看").color(Color32::from_gray(180)));
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(8.0);
+                let on = self.fullscreen;
+                let hint = if on { "離開全螢幕" } else { "全螢幕" };
+                if bar_icon(ui, Icon::Fullscreen, on, hint).clicked() {
+                    self.set_fullscreen(ctx, !on);
+                }
+                let on = self.actual_size;
+                let hint = if on {
+                    "符合視窗大小"
+                } else {
+                    "實際尺寸"
+                };
+                if bar_icon(ui, Icon::ActualSize, on, hint).clicked() {
+                    self.actual_size = !on;
+                }
+                let on = self.show_traffic;
+                let hint = if on {
+                    "隱藏傳輸數據"
+                } else {
+                    "顯示傳輸數據"
+                };
+                if bar_icon(ui, Icon::Traffic, on, hint).clicked() {
+                    self.show_traffic = !on;
+                }
+                if bar_icon(ui, Icon::Computer, false, "電腦配備").clicked() {
+                    self.show_specs(&self.controller_target.clone());
+                }
+                let bare = self.bare_keys;
+                let hint = if bare {
+                    "鍵盤直接傳到對方，用對方的輸入法\n按一下改用這台電腦的輸入法"
+                } else {
+                    "使用這台電腦的輸入法\n按一下改成鍵盤直接傳到對方"
+                };
+                if self.controller_allow_control
+                    && bar_icon(ui, Icon::Keyboard, bare, hint).clicked()
+                {
+                    self.use_bare_keys(!bare);
+                }
+            });
+        });
+    }
+
+    /// In fullscreen the picture has all of the space. The bar comes when the
+    /// pointer touches the upper edge, and at first to show that it is there.
+    pub(crate) fn draw_floating_bar(&mut self, ctx: &egui::Context) {
+        let screen = ctx.content_rect();
+        let width = 820.0f32.min(screen.width());
+        let place = Rect::from_min_size(
+            pos2(screen.center().x - width / 2.0, screen.top()),
+            vec2(width, 44.0),
+        );
+        let new = self
+            .fullscreen_since
+            .is_some_and(|since| since.elapsed() < Duration::from_secs(3));
+        let pointer = ctx.input(|input| input.pointer.hover_pos());
+        let near = pointer.is_some_and(|pointer| {
+            let height = if self.bar_shown { 52.0 } else { 3.0 };
+            place.x_range().contains(pointer.x) && pointer.y < screen.top() + height
+        });
+        self.bar_shown = new || near;
+        if !self.bar_shown {
+            return;
+        }
+        self.session_bar = Some(place);
+        ctx.request_repaint_after(Duration::from_millis(500));
+        egui::Area::new(egui::Id::unique("session-floating-bar"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(place.min)
+            .show(ctx, |ui| {
+                ui.set_width(width);
+                Frame::new()
+                    .fill(SESSION_BAR)
+                    .corner_radius(CornerRadius {
+                        nw: 0,
+                        ne: 0,
+                        sw: 8,
+                        se: 8,
+                    })
+                    .show(ui, |ui| self.draw_session_bar(ui, ctx));
+            });
+    }
+
+    /// How fast the session is. In the black beside or below the picture if it
+    /// fits there, or else in the lower right corner above the taskbar of the
+    /// other computer. Only drawn, so clicks go through.
+    pub(crate) fn draw_traffic(&mut self, ui: &Ui, area: Rect) {
+        let received = self.viewer.received.load(Ordering::Relaxed);
+        self.traffic
+            .update(received, crate::media::SENT.load(Ordering::Relaxed));
+        let (size, fps, video) = {
+            let mut screen = lock(&self.viewer.screen);
+            (screen.size, screen.frames_per_second(), screen.video)
+        };
+        if !self.show_traffic || size.1 == 0 {
+            return;
+        }
+        let (down, up) = self.traffic.rates;
+        let mut lines = vec![
+            format!("Download  {}", bit_rate(down)),
+            format!("Upload     {}", bit_rate(up)),
+            format!("{}p  |  {fps} FPS", size.1),
+        ];
+        let way = match self.controller_lan {
+            Some(true) => "LAN",
+            _ => "P2P",
+        };
+        lines.push(match self.relay_rtt_ms {
+            Some(delay) => format!("{way}  |  Latency {delay} ms"),
+            None => way.to_owned(),
+        });
+        if !video {
+            lines.push("Compatibility mode".to_owned());
+        }
+        let font = egui::FontId::proportional(13.0);
+        let galley =
+            ui.painter()
+                .layout_no_wrap(lines.join("\n"), font, Color32::from_white_alpha(235));
+        let size = galley.size() + vec2(20.0, 14.0);
+        let picture = self.remote_rect.unwrap_or(area);
+        let gap = 12.0;
+        let beside = area.right() - picture.right() >= size.x + gap;
+        let below = area.bottom() - picture.bottom() >= size.y + gap;
+        let taskbar = if beside || below {
+            0.0
+        } else {
+            (area.bottom() - picture.bottom()).max(0.0) + picture.height() * 0.05
+        };
+        let right = if beside || below {
+            area.right()
+        } else {
+            picture.right().min(area.right())
+        };
+        let corner = pos2(right - gap, area.bottom() - gap - taskbar);
+        let rect = Rect::from_min_size(corner - size, size);
+        ui.painter()
+            .rect_filled(rect, 6.0, Color32::from_black_alpha(130));
+        ui.painter()
+            .galley(rect.min + vec2(10.0, 7.0), galley, Color32::WHITE);
+        ui.ctx().request_repaint_after(Duration::from_secs(1));
+    }
+
+    pub(crate) fn draw_remote_screen(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let (desktop, cursor) = {
+            let mut screen = lock(&self.viewer.screen);
+            if let Some(image) = screen.jpeg.take() {
+                let options = egui::TextureOptions::LINEAR;
+                self.jpeg_texture = Some(ctx.load_texture("remote-screen", image, options));
+            } else if screen.video {
+                self.jpeg_texture = None;
+            }
+            if let Some(shape) = screen.shape.take() {
+                let size = [shape.width as usize, shape.height as usize];
+                let image = egui::ColorImage::from_rgba_unmultiplied(size, &shape.rgba);
+                let options = egui::TextureOptions::LINEAR;
+                let hot = vec2(shape.hot_x as f32, shape.hot_y as f32);
+                self.cursor_texture =
+                    Some((ctx.load_texture("remote-cursor", image, options), hot));
+            }
+            (screen.desktop, screen.cursor)
+        };
+        if desktop.0 == 0 || desktop.1 == 0 {
+            // Hosts that cannot say why they send nothing.
+            let slow = self
+                .controller_started_at
+                .is_some_and(|start| start.elapsed() > Duration::from_secs(5));
+            let note = lock(&self.viewer.screen).note.clone();
+            let text = match (slow, note.is_empty()) {
+                (false, _) => "等待安全畫面串流…".to_owned(),
+                (true, true) => "還沒收到對方的畫面，請確認對方電腦沒有鎖定。".to_owned(),
+                (true, false) => format!("還沒收到對方的畫面。對方回報：{note}"),
+            };
+            ui.centered_and_justified(|ui| {
+                ui.label(RichText::new(text).color(Color32::from_gray(200)));
+            });
+            return;
+        }
+        // One remote pixel is at most one local pixel, whatever size the
+        // picture was sent in.
+        let desktop = vec2(desktop.0 as f32, desktop.1 as f32);
+        let available = ui.available_size();
+        let native = 1.0 / ctx.pixels_per_point().max(1.0);
+        let scale = if self.actual_size {
+            native
+        } else {
+            (available.x / desktop.x).min(available.y / desktop.y)
+        };
+        let size = desktop * scale;
+        // Neither the picture nor a sharp edge of it may fade.
+        ui.spacing_mut().scroll.fade.strength = 0.0;
+        egui::ScrollArea::new([self.actual_size; 2])
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                // Center the picture when it is smaller than the window.
+                let (area, _) = ui.allocate_exact_size(size.max(available), Sense::hover());
+                let rect = Rect::from_center_size(area.center(), size);
+                let id = ui.scope_id().with("remote-screen");
+                let response = ui.interact(rect, id, Sense::click_and_drag());
+                if let Some(texture) = &self.jpeg_texture {
+                    egui::Image::new((texture.id(), size)).paint_at(ui, rect);
+                } else {
+                    ui.painter()
+                        .add(self.video_painter.shape(&self.viewer, rect));
+                }
+                self.remote_rect = Some(rect);
+                self.draw_remote_cursor(ui, &response, cursor, scale);
+                // An invisible, focused text widget gives Windows IME a real
+                // composition target while typing remains on the desktop.
+                // The choices of the input method appear below it, so near where
+                // the text most likely goes.
+                let visible = rect.intersect(ui.clip_rect()).shrink(60.0);
+                let spot = self.typing_spot.unwrap_or(visible.center_bottom());
+                let spot = spot.clamp(visible.min, visible.max.max(visible.min));
+                let ime_rect = Rect::from_min_size(spot, vec2(1.0, 20.0));
+                self.draw_composing(ui, spot);
+                // It keeps the focus for as long as the keyboard belongs to the
+                // remote desktop; Enter, Tab, Esc and arrows must not move it.
+                let id = egui::Id::unique("remote-ime-input");
+                ctx.memory_mut(|memory| match memory.has_focus(id) {
+                    false if self.remote_focus => memory.request_focus(id),
+                    true if !self.remote_focus => memory.surrender_focus(id),
+                    _ => {}
+                });
+                ui.put(
+                    ime_rect,
+                    egui::TextEdit::singleline(&mut self.local_ime_text)
+                        .id(id)
+                        .return_key(None)
+                        .event_filter(egui::EventFilter {
+                            tab: true,
+                            horizontal_arrows: true,
+                            vertical_arrows: true,
+                            escape: true,
+                        })
+                        .frame(Frame::NONE)
+                        .text_color(egui::Color32::TRANSPARENT),
+                );
+                if self.bare_keys {
+                    // Nothing is composed here.
+                    ui.output_mut(|output| output.ime = None);
+                }
+            });
+    }
+
+    /// What is being composed, as the other computer gets it only when it is
+    /// finished.
+    pub(crate) fn draw_composing(&self, ui: &Ui, spot: Pos2) {
+        if self.composing.is_empty() {
+            return;
+        }
+        let white = Color32::WHITE;
+        let font = egui::FontId::proportional(20.0);
+        let galley = ui
+            .painter()
+            .layout_no_wrap(self.composing.clone(), font, white);
+        let size = galley.size() + vec2(20.0, 12.0);
+        let rect = Rect::from_min_size(spot - vec2(0.0, size.y + 4.0), size);
+        ui.painter()
+            .rect_filled(rect, 6.0, Color32::from_black_alpha(215));
+        ui.painter()
+            .galley(rect.min + vec2(10.0, 6.0), galley, white);
+    }
+
+    /// Video carries no pointer. While controlling, its shape follows the local
+    /// mouse, which feels immediate on any connection.
+    pub(crate) fn draw_remote_cursor(
+        &self,
+        ui: &Ui,
+        response: &egui::Response,
+        cursor: Option<Option<(i32, i32)>>,
+        scale: f32,
+    ) {
+        let (Some((texture, hot)), Some(Some((x, y)))) = (&self.cursor_texture, cursor) else {
+            return;
+        };
+        let size_scale = scale.max(0.6 / ui.ctx().pixels_per_point());
+        let local = response
+            .hover_pos()
+            .filter(|_| self.controller_allow_control);
+        let corner = match local {
+            Some(position) => {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::None);
+                position - *hot * size_scale
+            }
+            None => response.rect.min + vec2(x as f32, y as f32) * scale,
+        };
+        let rect = Rect::from_min_size(corner, texture.size_vec2() * size_scale);
+        let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        ui.painter()
+            .image(texture.id(), rect, whole, Color32::WHITE);
+    }
+
+    pub(crate) fn set_fullscreen(&mut self, ctx: &egui::Context, on: bool) {
+        self.fullscreen = on;
+        self.fullscreen_since = on.then(std::time::Instant::now);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(on));
+    }
+}
+
+/// A button of the session bar, in the next place.
+pub(crate) fn bar_icon(ui: &mut Ui, icon: Icon, on: bool, hint: &str) -> egui::Response {
+    let (rect, _) = ui.allocate_exact_size(vec2(38.0, 30.0), Sense::hover());
+    bar_button(ui, rect, icon, on, hint)
+}
+
+pub(crate) fn bar_button(
+    ui: &mut Ui,
+    rect: Rect,
+    icon: Icon,
+    on: bool,
+    hint: &str,
+) -> egui::Response {
+    let id = ui.scope_id().with(("bar-button", icon as u8));
+    let response = ui.interact(rect, id, Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, hint));
+    let painter = ui.painter();
+    if response.hovered() || response.has_focus() {
+        let fill = match icon {
+            Icon::Close => Color32::from_rgb(200, 50, 60),
+            _ => Color32::from_gray(75),
+        };
+        painter.rect_filled(rect, 4.0, fill);
+    }
+    let color = if on { ACCENT } else { Color32::from_gray(225) };
+    let stroke = Stroke::new(1.6, color);
+    let center = rect.center();
+    match icon {
+        Icon::Close => {
+            for (from, to) in [((-5.0, -5.0), (5.0, 5.0)), ((-5.0, 5.0), (5.0, -5.0))] {
+                let points = [center + from.into(), center + to.into()];
+                painter.line_segment(points, stroke);
+            }
+        }
+        Icon::Copy => {
+            let back = if response.hovered() {
+                Color32::from_gray(75)
+            } else {
+                Color32::from_rgb(18, 19, 21)
+            };
+            for offset in [vec2(2.0, -2.0), vec2(-2.0, 2.0)] {
+                let sheet = Rect::from_center_size(center + offset, vec2(9.0, 11.0));
+                painter.rect(sheet, 2.0, back, stroke, egui::StrokeKind::Middle);
+            }
+        }
+        Icon::Fullscreen => {
+            for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let corner = center + vec2(8.0 * x, 6.0 * y);
+                painter.line_segment([corner, corner - vec2(5.0 * x, 0.0)], stroke);
+                painter.line_segment([corner, corner - vec2(0.0, 4.0 * y)], stroke);
+            }
+        }
+        Icon::ActualSize => {
+            let font = bold(ui.ctx(), 13.0);
+            painter.text(center, egui::Align2::CENTER_CENTER, "1:1", font, color);
+        }
+        Icon::Traffic => {
+            for (x, height) in [(-6.0, 5.0), (0.0, 9.0), (6.0, 13.0)] {
+                let foot = center + vec2(x, 6.5);
+                let stroke = Stroke::new(3.0, color);
+                painter.line_segment([foot, foot - vec2(0.0, height)], stroke);
+            }
+        }
+        Icon::Keyboard => {
+            let board = Rect::from_center_size(center, vec2(20.0, 13.0));
+            painter.rect_stroke(board, 2.0, stroke, egui::StrokeKind::Middle);
+            for (x, y) in [(-6.0, -2.5), (-2.0, -2.5), (2.0, -2.5), (6.0, -2.5)] {
+                painter.circle_filled(center + vec2(x, y), 1.1, color);
+            }
+            painter.hline(center.x - 5.0..=center.x + 5.0, center.y + 2.5, stroke);
+        }
+        Icon::Computer => {
+            let screen = Rect::from_center_size(center - vec2(0.0, 2.0), vec2(17.0, 11.0));
+            painter.rect_stroke(screen, 1.5, stroke, egui::StrokeKind::Middle);
+            let foot = center.y + 7.0;
+            painter.hline(center.x - 5.0..=center.x + 5.0, foot, stroke);
+        }
+    }
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(hint)
+}
+
+/// Like a stopwatch.
+pub(crate) fn clock_time(seconds: u64) -> String {
+    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes:02}:{seconds:02}")
+    }
+}
+
+pub(crate) fn bit_rate(bits: f64) -> String {
+    if bits >= 1e6 {
+        format!("{:.1} Mbps", bits / 1e6)
+    } else {
+        format!("{:.0} Kbps", bits / 1e3)
+    }
+}

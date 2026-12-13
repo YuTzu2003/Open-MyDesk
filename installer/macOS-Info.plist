@@ -3,6 +3,7 @@
   <key>CFBundleExecutable</key><string>open-mydesk</string>
   <key>CFBundleIdentifier</key><string>com.open-mydesk.desktop</string>
   <key>CFBundleName</key><string>Open-MyDesk</string>
+  <key>CFBundleIconFile</key><string>Open-MyDesk</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleVersion</key><string>1</string>
   <key>CFBundleShortVersionString</key><string>0.1.0</string>

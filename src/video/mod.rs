@@ -106,10 +106,10 @@ pub struct Picture {
 }
 
 #[cfg(windows)]
-#[path = "video_windows.rs"]
+#[path = "windows.rs"]
 mod backend;
 #[cfg(unix)]
-#[path = "unix/video.rs"]
+#[path = "unix.rs"]
 mod backend;
 pub use backend::{Decoder, ScreenEncoder};
 

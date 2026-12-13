@@ -17,7 +17,6 @@ pub struct PeerStore {
 pub struct Computer {
     pub device_id: String,
     pub name: String,
-    pub favorite: bool,
     pub last_seen: Option<String>,
     pub has_password: bool,
 }
@@ -136,29 +135,20 @@ impl PeerStore {
 
     pub fn computers(&self) -> Result<Vec<Computer>> {
         let mut query = self.db.prepare(
-            "SELECT device_id,name,favorite,last_seen,protected_password IS NOT NULL
+            "SELECT device_id,name,last_seen,protected_password IS NOT NULL
             FROM saved_computers WHERE network=?1
-            ORDER BY favorite DESC, last_connected DESC, name, device_id LIMIT 200",
+            ORDER BY last_connected DESC, name, device_id LIMIT 200",
         )?;
         Ok(query
             .query_map([""], |r| {
                 Ok(Computer {
                     device_id: r.get(0)?,
                     name: r.get(1)?,
-                    favorite: r.get(2)?,
-                    last_seen: r.get(3)?,
-                    has_password: r.get(4)?,
+                    last_seen: r.get(2)?,
+                    has_password: r.get(3)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)
-    }
-
-    pub fn favorite(&self, id: &str, value: bool) -> Result<()> {
-        self.db.execute(
-            "UPDATE saved_computers SET favorite=?3 WHERE network=?1 AND device_id=?2",
-            params!["", id, value],
-        )?;
-        Ok(())
     }
 
     pub fn thumbnail(&self, id: &str) -> Result<Option<Vec<u8>>> {
@@ -312,7 +302,7 @@ mod tests {
     }
 
     #[test]
-    fn names_and_favorites_survive_restart() {
+    fn names_survive_restart() {
         let path = std::env::temp_dir().join(format!(
             "remotedesk-computers-{}.sqlite3",
             uuid::Uuid::new_v4()
@@ -320,13 +310,11 @@ mod tests {
         {
             let store = PeerStore::open(&path).unwrap();
             store.save_computer("ABCD1234EF56", "Office PC").unwrap();
-            store.favorite("ABCD1234EF56", true).unwrap();
         }
         {
             let store = PeerStore::open(&path).unwrap();
             let computers = store.computers().unwrap();
             assert_eq!(computers[0].name, "Office PC");
-            assert!(computers[0].favorite);
         }
         std::fs::remove_file(path).unwrap();
     }

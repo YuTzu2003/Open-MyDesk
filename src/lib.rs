@@ -1,22 +1,10 @@
-pub mod audit;
-pub mod client;
-#[cfg_attr(unix, path = "unix/clipboard.rs")]
-pub mod clipboard;
-pub mod config;
-pub mod crypto;
-pub mod database;
-pub mod history;
-pub mod host;
-pub mod keyboard;
-pub mod lan;
-pub mod p2p;
-pub mod peers;
-pub mod protocol;
-pub mod relay;
-#[cfg_attr(unix, path = "unix/session.rs")]
-pub mod session;
-pub mod share;
-pub mod specs;
-pub mod stun;
+//! Open-MyDesk: the parts that the desktop app and the coordination server are
+//! made of. The app itself is in `app`, the server in `bin/server.rs`.
+pub mod network;
+pub mod storage;
+pub mod system;
 pub mod video;
-pub mod wallpaper;
+
+pub use network::{client, crypto, database, host, lan, p2p, protocol, relay, share, stun};
+pub use storage::{audit, config, history, peers};
+pub use system::{clipboard, keyboard, keycodes, session, specs, wallpaper};

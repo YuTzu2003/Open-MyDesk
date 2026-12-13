@@ -40,10 +40,6 @@ pub enum ClientMessage {
         session_id: String,
         message: Vec<u8>,
     },
-    PeerCandidate {
-        session_id: String,
-        address: std::net::SocketAddr,
-    },
     PeerEndpoint {
         session_id: String,
         addresses: Vec<std::net::SocketAddr>,
@@ -111,10 +107,6 @@ pub enum ServerMessage {
     PakeMessage {
         session_id: String,
         message: Vec<u8>,
-    },
-    PeerCandidate {
-        session_id: String,
-        address: std::net::SocketAddr,
     },
     PeerEndpoint {
         session_id: String,
@@ -212,7 +204,6 @@ impl ClientMessage {
             | Self::SessionReady { session_id, .. }
             | Self::SessionOptions { session_id, .. }
             | Self::PakeMessage { session_id, .. }
-            | Self::PeerCandidate { session_id, .. }
             | Self::PeerEndpoint { session_id, .. }
             | Self::SessionActive { session_id }
             | Self::CloseSession { session_id, .. } => Some(session_id),

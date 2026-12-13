@@ -1,4 +1,3 @@
-# 編譯產物
 target/
 /dist/
 *.exe
@@ -13,13 +12,11 @@ target/
 *.tar.gz
 *.dmg
 
-# Cloudflare 協調服務
 node_modules/
 .wrangler/
 .dev.vars
 .dev.vars.*
 
-# 執行時產生的資料：裝置 ID、密碼、連線紀錄
 open-mydesk-data/
 remotedesk-data/
 remotedesk-portable-data/
@@ -36,7 +33,6 @@ open-mydesk-diagnostics.jsonl
 *.log
 *.dmp
 
-# 個人設定與金鑰
 /server-url.txt
 .env
 .env.*
@@ -50,7 +46,6 @@ credentials.json
 *.crt
 *.cer
 
-# 編輯器與開發工具
 .vscode/
 .idea/
 .vs/
@@ -61,8 +56,6 @@ credentials.json
 *~
 /graft/
 /.codegraph/
-
-# 作業系統
 .DS_Store
 Thumbs.db
 Desktop.ini

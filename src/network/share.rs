@@ -190,8 +190,7 @@ impl Share {
         share
     }
 
-    /// Uses the clipboard of Windows. Without this nothing is copied or pasted.
-    #[cfg(windows)]
+    /// Uses the clipboard of the system. Without this nothing is copied or pasted.
     pub fn use_system_clipboard(self: &Arc<Self>) {
         *lock(&self.system) = Some(clipboard::start(Arc::downgrade(self)));
     }
@@ -219,9 +218,19 @@ impl Share {
         self.enabled.load(Ordering::Relaxed) && lock(&self.links).contains_key(session)
     }
 
+    /// Whether what is copied here goes anywhere.
+    pub fn in_use(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed) && !lock(&self.links).is_empty()
+    }
+
+    /// Something for the interface to show.
+    pub fn tell(&self, notice: &str) {
+        *lock(&self.notice) = Some(notice.to_owned());
+    }
+
     /// Something was copied on this computer.
     pub fn copied(&self, content: Copied, session: Option<String>) {
-        if self.enabled.load(Ordering::Relaxed) && !lock(&self.links).is_empty() {
+        if self.in_use() {
             let _ = self.jobs.send(Job::Copied { content, session });
         }
     }
@@ -398,6 +407,14 @@ fn offer(share: &Share, content: Copied, session: Option<String>) {
     }
 }
 
+/// The last change, counted as Windows does.
+#[cfg(unix)]
+fn file_time(metadata: &std::fs::Metadata) -> u64 {
+    use std::os::unix::fs::MetadataExt as _;
+    const FROM_1601_TO_1970: i64 = 11_644_473_600;
+    (metadata.mtime() + FROM_1601_TO_1970).max(0) as u64 * 10_000_000
+}
+
 /// All files below the copied ones, or `None` if there are too many.
 fn list(copied: &[PathBuf]) -> Option<(Vec<Entry>, Vec<PathBuf>)> {
     #[cfg(windows)]
@@ -434,7 +451,7 @@ fn list(copied: &[PathBuf]) -> Option<(Vec<Entry>, Vec<PathBuf>)> {
             #[cfg(windows)]
             modified: metadata.last_write_time(),
             #[cfg(unix)]
-            modified: 0,
+            modified: file_time(&metadata),
         });
         files.push(path);
         if entries.len() + open.len() > MAX_FILES || characters > MAX_LIST {

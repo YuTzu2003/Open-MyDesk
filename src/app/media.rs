@@ -17,8 +17,12 @@ use eframe::{
     egui::{self, ColorImage},
     egui_glow, glow,
 };
-use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
+#[cfg(windows)]
+use enigo::Key;
+use enigo::{Axis, Button, Coordinate, Direction, Enigo, Keyboard, Mouse, Settings};
 use image as capture_image;
+#[cfg(unix)]
+use remotedesk::keycodes;
 use remotedesk::{
     client::{ClientHandle, NetEvent, Outbound},
     protocol::{InputAction, MouseButton, SecurePayload, encode_relay_frame, split_relay_frame},
@@ -572,7 +576,11 @@ impl Flow {
 
     /// A missing acknowledgement must not stop the stream forever.
     fn recover_stalled(&mut self) -> bool {
-        if self.waiting.front().is_some_and(|(_, sent)| sent.elapsed() >= Duration::from_secs(3)) {
+        if self
+            .waiting
+            .front()
+            .is_some_and(|(_, sent)| sent.elapsed() >= Duration::from_secs(3))
+        {
             self.waiting.clear();
             self.fastest = None;
             self.current = (self.current / 2).max(Self::MINIMUM);
@@ -662,43 +670,18 @@ impl HostInput {
     fn key(&mut self, key: u16, direction: Direction) {
         if let Some(enigo) = &mut self.enigo {
             #[cfg(windows)]
-            let key = Key::Other(key as u32);
+            let _ = enigo.key(Key::Other(key as u32), direction);
             #[cfg(unix)]
-            let key = match key {
-                8 => Key::Backspace,
-                9 => Key::Tab,
-                13 => Key::Return,
-                27 => Key::Escape,
-                32 => Key::Space,
-                33 => Key::PageUp,
-                34 => Key::PageDown,
-                35 => Key::End,
-                36 => Key::Home,
-                37 => Key::LeftArrow,
-                38 => Key::UpArrow,
-                39 => Key::RightArrow,
-                40 => Key::DownArrow,
-                46 => Key::Delete,
-                0x10 | 0xa0 | 0xa1 => Key::Shift,
-                0x11 | 0xa2 | 0xa3 => Key::Control,
-                0x12 | 0xa4 | 0xa5 => Key::Alt,
-                0x5b | 0x5c => Key::Meta,
-                0x30..=0x39 | 0x41..=0x5a => Key::Unicode((key as u8 as char).to_ascii_lowercase()),
-                0x70 => Key::F1,
-                0x71 => Key::F2,
-                0x72 => Key::F3,
-                0x73 => Key::F4,
-                0x74 => Key::F5,
-                0x75 => Key::F6,
-                0x76 => Key::F7,
-                0x77 => Key::F8,
-                0x78 => Key::F9,
-                0x79 => Key::F10,
-                0x7a => Key::F11,
-                0x7b => Key::F12,
-                _ => return,
-            };
-            let _ = enigo.key(key, direction);
+            {
+                let code = if cfg!(target_os = "macos") {
+                    keycodes::macos(key)
+                } else {
+                    keycodes::x11(key)
+                };
+                if let Some(code) = code {
+                    let _ = enigo.raw(code, direction);
+                }
+            }
         }
     }
 
@@ -1228,7 +1211,10 @@ mod tests {
         let host = HostMedia::new(
             crypto,
             Share::new(false),
-            VideoSettings { max_height: 1080, fps: 30 },
+            VideoSettings {
+                max_height: 1080,
+                fps: 30,
+            },
             55,
         );
         {
@@ -1238,8 +1224,13 @@ mod tests {
         }
         let mut controller =
             SecureChannel::from_shared_secret(b"test secret", session, false).unwrap();
-        let input = SecurePayload::Input(InputAction::Key { virtual_key: 0x41, pressed: true });
-        let packet = controller.seal_bytes(session, &serde_json::to_vec(&input).unwrap()).unwrap();
+        let input = SecurePayload::Input(InputAction::Key {
+            virtual_key: 0x41,
+            pressed: true,
+        });
+        let packet = controller
+            .seal_bytes(session, &serde_json::to_vec(&input).unwrap())
+            .unwrap();
         assert!(host.receive(session, &packet).is_none());
         assert!(lock(&host.input).keys.contains(&0x41));
     }

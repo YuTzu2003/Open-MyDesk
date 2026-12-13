@@ -308,18 +308,6 @@ fn handle_control(
                 message,
             },
         ),
-        ClientMessage::PeerCandidate {
-            session_id,
-            address,
-        } => route_session_control(
-            state,
-            connection_id,
-            session_id,
-            ServerMessage::PeerCandidate {
-                session_id: String::new(),
-                address,
-            },
-        ),
         ClientMessage::PeerEndpoint {
             session_id,
             addresses,
@@ -674,19 +662,6 @@ fn route_session_control(
                 return;
             }
         }
-        ServerMessage::PeerCandidate { session_id: id, .. } => {
-            if !route.active {
-                return;
-            }
-            *id = session_id;
-            if route.host_connection == connection_id {
-                &route.controller_tx
-            } else if route.controller_connection == connection_id {
-                &route.host_tx
-            } else {
-                return;
-            }
-        }
         ServerMessage::SessionReady { session_id: id, .. }
         | ServerMessage::SessionOptions { session_id: id, .. }
             if route.host_connection == connection_id =>
@@ -909,59 +884,6 @@ fn finish_connection_record(
 #[cfg(test)]
 mod candidate_tests {
     use super::*;
-
-    #[test]
-    fn candidates_go_only_to_authenticated_session_peer() {
-        let database = Database::open(std::path::Path::new(":memory:")).unwrap();
-        let (host_tx, mut host_rx) = mpsc::unbounded_channel();
-        let (viewer_tx, mut viewer_rx) = mpsc::unbounded_channel();
-        let mut hub = Hub::default();
-        hub.sessions.insert(
-            "session".into(),
-            SessionRoute {
-                host_id: "device".into(),
-                host_connection: "host".into(),
-                controller_connection: "viewer".into(),
-                host_tx,
-                controller_tx: viewer_tx,
-                allow_control: false,
-                approved: false,
-                active: false,
-                created_at: Instant::now(),
-                started_at: None,
-            },
-        );
-        let state = RelayState(Arc::new(RelayInner {
-            database: Mutex::new(database),
-            hub: Mutex::new(hub),
-        }));
-        let candidate = || ServerMessage::PeerCandidate {
-            session_id: String::new(),
-            address: "192.0.2.1:1234".parse().unwrap(),
-        };
-        route_session_control(&state, "host", "session".into(), candidate());
-        assert!(viewer_rx.try_recv().is_err());
-        state
-            .0
-            .hub
-            .lock()
-            .unwrap()
-            .sessions
-            .get_mut("session")
-            .unwrap()
-            .active = true;
-        route_session_control(&state, "intruder", "session".into(), candidate());
-        assert!(viewer_rx.try_recv().is_err());
-        assert!(host_rx.try_recv().is_err());
-        route_session_control(&state, "host", "session".into(), candidate());
-        let Message::Text(text) = viewer_rx.try_recv().unwrap() else {
-            panic!("expected text")
-        };
-        assert!(
-            matches!(serde_json::from_str::<ServerMessage>(&text).unwrap(), ServerMessage::PeerCandidate { ref session_id, .. } if session_id == "session")
-        );
-        assert!(host_rx.try_recv().is_err());
-    }
 
     #[test]
     fn direct_endpoints_require_consent_and_never_accept_third_party_senders() {
