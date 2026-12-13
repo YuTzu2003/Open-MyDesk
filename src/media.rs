@@ -18,6 +18,7 @@ use eframe::{
     egui_glow, glow,
 };
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
+use image as capture_image;
 use remotedesk::{
     client::{ClientHandle, NetEvent, Outbound},
     protocol::{InputAction, MouseButton, SecurePayload, encode_relay_frame, split_relay_frame},
@@ -28,7 +29,11 @@ use remotedesk::{
         cursor_message, cursor_shape_message, video_message,
     },
 };
-use screenshots::{Screen, image as capture_image};
+#[cfg(not(target_os = "linux"))]
+use screenshots::Screen;
+#[cfg(target_os = "linux")]
+#[path = "unix/x11.rs"]
+mod x11;
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::SharedCrypto;
@@ -46,6 +51,8 @@ pub enum AppEvent {
     Payload(String, Option<SecurePayload>),
     /// The host of this session told its name, and that it can copy and paste.
     Hello(String, String),
+    /// What the other side of this session told about itself.
+    About(String, share::About),
 }
 
 pub struct AppClient {
@@ -170,6 +177,9 @@ impl HostMedia {
             .open_bytes(session, packet);
         let payload = match opened {
             Ok(message) if message.first().is_some_and(|kind| *kind != b'{') => {
+                if let Some(about) = share::parse_about(&message) {
+                    return Some(AppEvent::About(session.to_owned(), about));
+                }
                 self.share.receive(session, &message);
                 return None;
             }
@@ -228,7 +238,7 @@ impl HostMedia {
                     encoder = None;
                 }
             }
-            let wants_video = lock(&self.video).as_deref() == Some(session);
+            let wants_video = cfg!(windows) && lock(&self.video).as_deref() == Some(session);
             if encoder.is_none() && wants_video && Instant::now() >= retry_at {
                 match ScreenEncoder::new(settings) {
                     Ok(new) => {
@@ -299,15 +309,47 @@ impl HostMedia {
 }
 
 fn capture_jpeg(quality: u8) -> Option<(u32, u32, Vec<u8>)> {
-    let screen = Screen::all().ok()?.into_iter().next()?;
-    let captured = screen.capture().ok()?;
-    let (width, height) = captured.dimensions();
-    let thumbnail = capture_image::imageops::thumbnail(&captured, 1600, 900);
+    #[cfg(target_os = "linux")]
+    {
+        let captured = x11::capture()?;
+        Some((
+            captured.width(),
+            captured.height(),
+            encode_jpeg(&captured, quality)?,
+        ))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let screen = Screen::all().ok()?.into_iter().next()?;
+        let captured = screen.capture().ok()?;
+        #[cfg(target_os = "macos")]
+        let (width, height) = (screen.display_info.width, screen.display_info.height);
+        #[cfg(not(target_os = "macos"))]
+        let (width, height) = captured.dimensions();
+        let image = capture_image::RgbaImage::from_raw(
+            captured.width(),
+            captured.height(),
+            captured.into_raw(),
+        )?;
+        Some((width, height, encode_jpeg(&image, quality)?))
+    }
+}
+
+fn encode_jpeg(captured: &capture_image::RgbaImage, quality: u8) -> Option<Vec<u8>> {
+    let scale = (1600.0 / captured.width() as f64)
+        .min(900.0 / captured.height() as f64)
+        .min(1.0);
+    let width = (f64::from(captured.width()) * scale).round().max(1.0) as u32;
+    let height = (f64::from(captured.height()) * scale).round().max(1.0) as u32;
+    let thumbnail = capture_image::DynamicImage::ImageRgba8(capture_image::imageops::thumbnail(
+        captured, width, height,
+    ))
+    .to_rgb8();
     let mut jpeg = Vec::new();
     capture_image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, quality.clamp(25, 90))
-        .encode_image(&capture_image::DynamicImage::ImageRgba8(thumbnail))
+        .encode_image(&thumbnail)
         .ok()?;
-    Some((width, height, jpeg))
+    Some(jpeg)
 }
 
 /// Decides how much to send from how fast frames are acknowledged.
@@ -420,7 +462,44 @@ impl HostInput {
 
     fn key(&mut self, key: u16, direction: Direction) {
         if let Some(enigo) = &mut self.enigo {
-            let _ = enigo.key(Key::Other(key as u32), direction);
+            #[cfg(windows)]
+            let key = Key::Other(key as u32);
+            #[cfg(unix)]
+            let key = match key {
+                8 => Key::Backspace,
+                9 => Key::Tab,
+                13 => Key::Return,
+                27 => Key::Escape,
+                32 => Key::Space,
+                33 => Key::PageUp,
+                34 => Key::PageDown,
+                35 => Key::End,
+                36 => Key::Home,
+                37 => Key::LeftArrow,
+                38 => Key::UpArrow,
+                39 => Key::RightArrow,
+                40 => Key::DownArrow,
+                46 => Key::Delete,
+                0x10 | 0xa0 | 0xa1 => Key::Shift,
+                0x11 | 0xa2 | 0xa3 => Key::Control,
+                0x12 | 0xa4 | 0xa5 => Key::Alt,
+                0x5b | 0x5c => Key::Meta,
+                0x30..=0x39 | 0x41..=0x5a => Key::Unicode((key as u8 as char).to_ascii_lowercase()),
+                0x70 => Key::F1,
+                0x71 => Key::F2,
+                0x72 => Key::F3,
+                0x73 => Key::F4,
+                0x74 => Key::F5,
+                0x75 => Key::F6,
+                0x76 => Key::F7,
+                0x77 => Key::F8,
+                0x78 => Key::F9,
+                0x79 => Key::F10,
+                0x7a => Key::F11,
+                0x7b => Key::F12,
+                _ => return,
+            };
+            let _ = enigo.key(key, direction);
         }
     }
 
@@ -597,6 +676,9 @@ impl ViewerMedia {
                 {
                     if let Some(name) = share::parse_hello(&message) {
                         return Some(AppEvent::Hello(session.to_owned(), name));
+                    }
+                    if let Some(about) = share::parse_about(&message) {
+                        return Some(AppEvent::About(session.to_owned(), about));
                     }
                     share.receive(session, &message);
                     return None;
@@ -934,6 +1016,49 @@ mod tests {
         assert!(input.keys.is_empty());
         input.apply("session", press());
         assert!(input.keys.is_empty());
+    }
+
+    #[test]
+    fn jpeg_portable_frame_round_trip() {
+        let pixels =
+            capture_image::RgbaImage::from_pixel(160, 90, capture_image::Rgba([220, 40, 35, 255]));
+        let jpeg = encode_jpeg(&pixels, 75).unwrap();
+        let viewer = ViewerMedia::default();
+        viewer.show_jpeg((160, 90), &STANDARD.encode(jpeg));
+        let screen = lock(&viewer.screen);
+        assert_eq!(screen.desktop, (160, 90));
+        assert_eq!(screen.size, (160, 90));
+        let pixel = screen.jpeg.as_ref().unwrap().pixels[0];
+        assert!(pixel.r() > 190 && pixel.b() < 60);
+    }
+
+    #[test]
+    #[ignore = "requires an accessible desktop"]
+    fn jpeg_desktop_smoke() {
+        let (width, height, jpeg) = capture_jpeg(70).expect("capture a desktop");
+        let viewer = ViewerMedia::default();
+        viewer.show_jpeg((width, height), &STANDARD.encode(jpeg));
+        let screen = lock(&viewer.screen);
+        assert_eq!(screen.desktop, (width, height));
+        assert!(
+            screen
+                .jpeg
+                .as_ref()
+                .is_some_and(|image| !image.pixels.is_empty())
+        );
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("OPEN_MYDESK_TEST_POINTER").is_some() {
+            let mut input = HostInput::new();
+            input.allow("test");
+            input.apply("test", InputAction::PointerMove { x: 31, y: 27 });
+            let device = input.enigo.as_ref().expect("X11 input device");
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while device.location().unwrap() != (31, 27) {
+                assert!(Instant::now() < deadline, "pointer did not move");
+                thread::sleep(Duration::from_millis(20));
+            }
+            input.revoke();
+        }
     }
 
     /// The whole path on this computer's real screen: capture, encode, encrypt,

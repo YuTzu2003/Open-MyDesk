@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL_VERSION: u16 = 3;
-pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const SESSION_PREFIX_LEN: usize = 36;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -24,6 +23,13 @@ pub enum ClientMessage {
         accepted: bool,
         allow_control: bool,
         reason: Option<String>,
+    },
+    /// How the host lets this controller in: with its password, or by someone
+    /// confirming over there. Sent before anyone decided.
+    SessionOptions {
+        session_id: String,
+        password: bool,
+        confirm: bool,
     },
     SessionReady {
         session_id: String,
@@ -76,6 +82,9 @@ pub enum ServerMessage {
         controller_name: String,
         #[serde(default)]
         unattended: bool,
+        /// Where the controller is, if this is known already.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        address: Option<std::net::IpAddr>,
     },
     SessionWaiting {
         session_id: String,
@@ -83,6 +92,13 @@ pub enum ServerMessage {
     SessionAccepted {
         session_id: String,
         allow_control: bool,
+    },
+    /// How the host lets this controller in: with its password, or by someone
+    /// confirming over there. Sent before anyone decided.
+    SessionOptions {
+        session_id: String,
+        password: bool,
+        confirm: bool,
     },
     SessionReady {
         session_id: String,
@@ -181,6 +197,7 @@ impl ClientMessage {
         match self {
             Self::Respond { session_id, .. }
             | Self::SessionReady { session_id, .. }
+            | Self::SessionOptions { session_id, .. }
             | Self::PakeMessage { session_id, .. }
             | Self::PeerCandidate { session_id, .. }
             | Self::PeerEndpoint { session_id, .. }

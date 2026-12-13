@@ -5,7 +5,10 @@ use anyhow::{Result, ensure};
 use rusqlite::{Connection, OptionalExtension as _, params};
 use std::path::Path;
 
-use crate::config::{protect_text, reveal_text};
+use crate::{
+    config::{protect_text, reveal_text},
+    specs::Specs,
+};
 
 pub struct PeerStore {
     db: Connection,
@@ -51,6 +54,12 @@ impl PeerStore {
             .is_ok();
         if !known {
             db.execute_batch("ALTER TABLE saved_computers ADD COLUMN protected_password TEXT")?;
+        }
+        if db.prepare("SELECT specs FROM saved_computers").is_err() {
+            db.execute_batch(
+                "ALTER TABLE saved_computers ADD COLUMN specs TEXT;
+                ALTER TABLE saved_computers ADD COLUMN specs_at TEXT;",
+            )?;
         }
         if db.prepare("SELECT thumbnail FROM saved_computers").is_err() {
             db.execute_batch("ALTER TABLE saved_computers ADD COLUMN thumbnail BLOB")?;
@@ -160,6 +169,35 @@ impl PeerStore {
         self.db.execute(
             "UPDATE saved_computers SET thumbnail=?3 WHERE network=?1 AND device_id=?2",
             params![network, id, image],
+        )?;
+        Ok(())
+    }
+
+    /// What the computer told when it was last connected to, and when that was.
+    pub fn specs(&self, network: &str, id: &str) -> Result<Option<(Specs, String)>> {
+        let found: Option<(Option<String>, Option<String>)> = self
+            .db
+            .query_row(
+                "SELECT specs,specs_at FROM saved_computers WHERE network=?1 AND device_id=?2",
+                params![network, id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((Some(json), at)) = found else {
+            return Ok(None);
+        };
+        Ok(Some((serde_json::from_str(&json)?, at.unwrap_or_default())))
+    }
+
+    pub fn set_specs(&self, network: &str, id: &str, specs: &Specs) -> Result<()> {
+        self.db.execute(
+            "UPDATE saved_computers SET specs=?3, specs_at=?4 WHERE network=?1 AND device_id=?2",
+            params![
+                network,
+                id,
+                serde_json::to_string(specs)?,
+                chrono::Utc::now().to_rfc3339()
+            ],
         )?;
         Ok(())
     }

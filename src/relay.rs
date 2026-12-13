@@ -268,6 +268,20 @@ fn handle_control(
             allow_control,
             reason,
         ),
+        ClientMessage::SessionOptions {
+            session_id,
+            password,
+            confirm,
+        } => route_session_control(
+            state,
+            connection_id,
+            session_id,
+            ServerMessage::SessionOptions {
+                session_id: String::new(),
+                password,
+                confirm,
+            },
+        ),
         ClientMessage::SessionReady {
             session_id,
             host_pake_message,
@@ -540,6 +554,7 @@ fn connect_to_host(
             session_id: session_id.clone(),
             controller_name,
             unattended,
+            address: None,
         },
     );
     let timeout_state = state.clone();
@@ -672,6 +687,7 @@ fn route_session_control(
             }
         }
         ServerMessage::SessionReady { session_id: id, .. }
+        | ServerMessage::SessionOptions { session_id: id, .. }
             if route.host_connection == connection_id =>
         {
             *id = session_id;

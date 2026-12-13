@@ -91,6 +91,16 @@ export class SignalingHub extends DurableObject {
         return;
       case "respond":
         return this.respond(me, data);
+      case "session_options": {
+        // The only message that passes before the host approved anything.
+        const s = this.session(data.session_id);
+        if (!s || s.host_conn !== me) return;
+        return this.send(this.connections.get(s.controller_conn), "session_options", {
+          session_id: s.id,
+          password: data.password === true,
+          confirm: data.confirm === true,
+        });
+      }
       case "session_ready":
         return this.route(me, data.session_id, "host", "session_ready", {
           host_pake_message: data.host_pake_message,

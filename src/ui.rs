@@ -8,12 +8,14 @@ use eframe::egui::{
 };
 use remotedesk::{
     config::AppConfig,
+    history::{Outcome, Record},
     peers::Computer,
     protocol::{ClientMessage, SecretKind},
     session,
+    specs::Specs,
 };
 
-use super::{Page, RemoteDeskApp, media::lock, video_settings};
+use super::{BOLD, Page, RemoteDeskApp, ShownSpecs, media::lock, video_settings};
 
 const BACKGROUND: Color32 = Color32::from_rgb(255, 255, 255);
 const BAR: Color32 = Color32::from_rgb(248, 249, 246);
@@ -26,13 +28,18 @@ const ACCENT_TEXT: Color32 = Color32::from_rgb(24, 29, 25);
 const TEXT: Color32 = Color32::from_rgb(18, 20, 19);
 const MUTED: Color32 = Color32::from_rgb(46, 49, 46);
 const ONLINE: Color32 = Color32::from_rgb(52, 199, 137);
+/// `ONLINE`, dark enough for text.
+const CONNECTED: Color32 = Color32::from_rgb(20, 128, 84);
 const BUSY: Color32 = Color32::from_rgb(245, 178, 70);
 const DANGER: Color32 = Color32::from_rgb(185, 45, 60);
+const DEVICE_ID: Color32 = Color32::from_rgb(218, 30, 40);
 
 const GAP: f32 = 16.0;
 const PAGE_MARGIN: i8 = 24;
 const CONTROL_HEIGHT: f32 = 36.0;
 const LABEL_WIDTH: f32 = 120.0;
+/// Height of a saved computer's picture compared to its width.
+const PREVIEW_SHAPE: f32 = 9.0 / 16.0;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub enum SettingsTab {
@@ -72,14 +79,16 @@ impl RemoteDeskApp {
             return;
         }
         self.draw_host_banner(ui);
+        self.draw_specs_dialog(&ctx);
         if show_session {
             self.draw_session(ui, &ctx);
             return;
         }
         self.draw_connect_dialog(&ctx);
+        self.draw_rename_dialog(&ctx);
         self.draw_sidebar(ui);
         self.draw_status_bar(ui);
-        if self.page != Page::Settings {
+        if matches!(self.page, Page::Control | Page::Computers) {
             self.draw_address_bar(ui);
         }
         page_panel().show(ui, |ui| {
@@ -89,6 +98,7 @@ impl RemoteDeskApp {
                 .show(ui, |ui| match self.page {
                     Page::Control => self.draw_home(ui),
                     Page::Computers => self.draw_computers(ui),
+                    Page::History => self.draw_history(ui),
                     Page::Settings => self.draw_settings(ui),
                 });
         });
@@ -105,8 +115,11 @@ impl RemoteDeskApp {
                     ui.label(RichText::new("Open-MyDesk").size(18.0).strong());
                 });
                 ui.add_space(30.0);
-                for (page, label) in [(Page::Control, "我的工作區"), (Page::Computers, "所有裝置")]
-                {
+                for (page, label) in [
+                    (Page::Control, "我的工作區"),
+                    (Page::Computers, "所有裝置"),
+                    (Page::History, "連線紀錄"),
+                ] {
                     if ui
                         .add_sized(
                             [ui.available_width(), 40.0],
@@ -145,7 +158,7 @@ impl RemoteDeskApp {
             });
     }
 
-    fn current_id(&self) -> Option<&str> {
+    pub(super) fn current_id(&self) -> Option<&str> {
         if self.config.lan_mode {
             self.config.lan_device_id.as_deref()
         } else {
@@ -214,6 +227,7 @@ impl RemoteDeskApp {
                 for (page, label) in [
                     (Page::Control, home.as_str()),
                     (Page::Computers, "電腦清單"),
+                    (Page::History, "連線紀錄"),
                     (Page::Settings, "設定"),
                 ] {
                     if tab(ui, label, self.page == page) {
@@ -329,13 +343,6 @@ impl RemoteDeskApp {
     fn draw_address_bar(&mut self, ui: &mut Ui) {
         bar(Panel::top("address"), SURFACE, 14).show(ui, |ui| {
             let idle = self.controller_client.is_none();
-            ui.add_enabled_ui(idle, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("驗證方式：");
-                    ui.selectable_value(&mut self.controller_unattended, false, "現場確認及驗證碼");
-                    ui.selectable_value(&mut self.controller_unattended, true, "密碼無人值守");
-                });
-            });
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 let field_width = ui.available_width() - 2.0 * (120.0 + 8.0);
@@ -365,25 +372,26 @@ impl RemoteDeskApp {
                     self.page = Page::Computers;
                 }
             });
-            if self.connecting.is_none() && self.controller_status != "尚未連線" {
+            if !self.connecting && self.controller_status != "尚未連線" {
                 ui.label(RichText::new(&self.controller_status).color(MUTED));
             }
         });
     }
 
-    /// Asks for the password or code, and shows how the connection proceeds.
+    /// Shows how the connection proceeds, and takes the password or code.
     fn draw_connect_dialog(&mut self, ctx: &egui::Context) {
-        let Some(tried) = self.connecting else {
+        if !self.connecting {
             return;
-        };
+        }
         let idle = self.controller_client.is_none();
-        let asked = self.controller_ready.as_ref().map(|r| r.secret_kind);
-        // A password is asked for beforehand, and again if it was wrong.
-        let kind = match asked {
-            Some(SecretKind::OneTimeCode) => Some(SecretKind::OneTimeCode),
-            _ if idle && self.controller_unattended => Some(SecretKind::Password),
-            _ => None,
-        };
+        let code = self
+            .controller_ready
+            .as_ref()
+            .is_some_and(|ready| matches!(ready.secret_kind, SecretKind::OneTimeCode));
+        // Unknown until the other side answered.
+        let (password, confirm) = self.controller_options.unwrap_or((true, true));
+        let asking = !idle && !code && !self.controller_unattended;
+        let password_field = password && (idle || asking);
         let network = self.network_scope();
         let name = self
             .computers
@@ -411,29 +419,35 @@ impl RemoteDeskApp {
                 if name.is_some() {
                     ui.label(RichText::new(id).color(MUTED));
                 }
-                match kind {
-                    Some(SecretKind::OneTimeCode) => {
-                        ui.label("請輸入對方電腦顯示的 6 位驗證碼");
-                    }
-                    Some(SecretKind::Password) if !tried => {
-                        ui.label("請輸入對方電腦的遠端存取密碼");
-                    }
-                    _ if idle => {
-                        ui.label(RichText::new(&self.controller_status).color(DANGER));
-                    }
-                    _ => {
-                        ui.horizontal(|ui| {
-                            ui.add(egui::Spinner::new().size(16.0).color(ACCENT_TEXT));
-                            ui.label(&self.controller_status);
+                if code {
+                    ui.label("對方已同意。請輸入對方電腦顯示的 6 位驗證碼");
+                } else if idle {
+                    ui.label(RichText::new(&self.controller_status).color(DANGER));
+                } else if confirm || self.controller_unattended {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new().size(16.0).color(ACCENT_TEXT));
+                        ui.label(if asking && self.controller_options.is_some() {
+                            "等待對方在那台電腦上確認…"
+                        } else {
+                            &self.controller_status
                         });
-                    }
+                    });
                 }
-                if let Some(kind) = kind {
-                    let is_password = matches!(kind, SecretKind::Password);
-                    let hint = if is_password { "密碼" } else { "驗證碼" };
+                if !password && !code {
+                    let text = "對方沒有設定密碼，只能由對方在那台電腦上確認。";
+                    ui.label(RichText::new(text).color(DANGER));
+                } else if password_field {
+                    ui.label(if asking && confirm {
+                        "知道密碼的話，直接輸入就能連線："
+                    } else {
+                        "請輸入對方電腦的密碼："
+                    });
+                }
+                if code || password_field {
+                    let hint = if code { "驗證碼" } else { "密碼" };
                     let secret = ui.add(
                         input(&mut self.controller_secret, hint)
-                            .password(is_password)
+                            .password(!code)
                             .desired_width(ui.available_width()),
                     );
                     submit = secret.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -441,7 +455,7 @@ impl RemoteDeskApp {
                         secret.request_focus();
                     }
                     english_only(ui, &secret);
-                    if is_password {
+                    if !code {
                         ui.checkbox(&mut self.remember_password, "記住密碼，下次直接連線");
                     }
                 }
@@ -449,9 +463,10 @@ impl RemoteDeskApp {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     let width = (ui.available_width() - 8.0) / 2.0;
-                    if kind.is_some() || idle {
-                        let label = if kind.is_some() { "連線" } else { "重試" };
-                        submit |= ui.add(primary(label, width)).clicked();
+                    if code || password_field || idle {
+                        // Without a password, only asking once more is left.
+                        let ready = idle || !self.controller_secret.is_empty();
+                        submit |= ui.add_enabled(ready, primary("連線", width)).clicked();
                     }
                     cancel = ui.add(secondary("取消", width)).clicked();
                 });
@@ -459,10 +474,8 @@ impl RemoteDeskApp {
             });
         if cancel {
             self.cancel_connecting();
-        } else if submit && kind.is_some() {
-            self.submit_secret();
         } else if submit {
-            self.start_controller();
+            self.submit_secret();
         }
     }
 
@@ -471,32 +484,49 @@ impl RemoteDeskApp {
         ui.horizontal(|ui| {
             dot(ui, self.host_color());
             ui.label(RichText::new(&self.config.display_name).size(25.0).strong());
-            ui.label(RichText::new(&self.host_status).color(MUTED));
+            // A long message must not make the page wider than the window.
+            ui.add(egui::Label::new(RichText::new(&self.host_status).color(MUTED)).truncate());
         });
-        ui.label(RichText::new("管理這台電腦，或輸入裝置 ID 開始連線。").color(MUTED));
         ui.add_space(16.0);
-        let rect = equal_row(ui, 1, 128.0)[0];
+        let rect = equal_row(ui, 1, 152.0)[0];
         card_at(ui, rect, |ui| {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let id = self.current_id().map(str::to_owned);
-                self.host_toggle(ui, 136.0);
-                if let Some(id) = &id
-                    && ui.add(primary("複製 ID", 136.0)).clicked()
-                {
-                    ui.ctx().copy_text(id.clone());
-                    self.notice = "已複製裝置 ID".to_owned();
+            ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                ui.label(RichText::new("這台電腦的 ID").color(MUTED));
+                let (line, _) =
+                    ui.allocate_exact_size(vec2(ui.available_width(), 44.0), Sense::hover());
+                if let Some(id) = self.current_id().map(str::to_owned) {
+                    let text = group_id(&id);
+                    let font = bold(ui.ctx(), 34.0);
+                    let size = ui
+                        .painter()
+                        .layout_no_wrap(text.clone(), font.clone(), DEVICE_ID)
+                        .size();
+                    // The number and the icon are centered together.
+                    let (button, gap) = (36.0, 8.0);
+                    let left = line.center().x - (size.x + gap + button) / 2.0;
+                    let number =
+                        Rect::from_min_size(pos2(left, line.center().y - size.y / 2.0), size);
+                    let text = RichText::new(text).font(font).color(DEVICE_ID);
+                    ui.place(number, egui::Label::new(text).extend());
+                    let icon = Rect::from_center_size(
+                        pos2(number.right() + gap + button / 2.0, line.center().y),
+                        vec2(button, button),
+                    );
+                    if copy_button(ui, icon).clicked() {
+                        ui.ctx().copy_text(id);
+                        self.notice = "已複製裝置 ID".to_owned();
+                    }
+                } else {
+                    ui.painter().text(
+                        line.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "啟用遠端存取後會取得 ID",
+                        egui::FontId::proportional(20.0),
+                        MUTED,
+                    );
                 }
-                ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                    ui.spacing_mut().item_spacing.y = 4.0;
-                    ui.label(RichText::new("這台電腦的 ID").color(MUTED));
-                    let (title, hint) = match &id {
-                        Some(id) => (group_id(id), "把這組 ID 告訴對方，對方就能向你請求連線。"),
-                        None => ("尚未註冊".to_owned(), "啟用遠端存取後會取得裝置 ID。"),
-                    };
-                    card_title(ui, RichText::new(title).size(32.0).color(ACCENT_TEXT));
-                    ui.label(RichText::new(hint).color(MUTED));
-                });
+                self.host_toggle(ui, 136.0);
             });
         });
         ui.add_space(12.0);
@@ -506,7 +536,7 @@ impl RemoteDeskApp {
             }
         });
         self.draw_tiles(ui, false);
-        if !self.starts_with_windows {
+        if cfg!(windows) && !self.starts_with_windows {
             ui.add_space(12.0);
             let rect = equal_row(ui, 1, 64.0)[0];
             paint_card(ui, rect);
@@ -591,6 +621,188 @@ impl RemoteDeskApp {
         }
     }
 
+    fn draw_rename_dialog(&mut self, ctx: &egui::Context) {
+        let Some(renaming) = &mut self.computers.renaming else {
+            return;
+        };
+        let (mut save, mut cancel) = (false, false);
+        egui::Modal::new(egui::Id::unique("rename-dialog"))
+            .frame(card().inner_margin(24.0))
+            .show(ctx, |ui| {
+                ui.set_width(380.0);
+                ui.spacing_mut().item_spacing.y = 10.0;
+                ui.label(RichText::new("編輯名稱").size(20.0).strong());
+                ui.label(RichText::new(group_id(&renaming.id)).color(MUTED));
+                let name = ui.add(
+                    input(&mut renaming.name, "電腦名稱，例如：家裡桌機")
+                        .char_limit(80)
+                        .desired_width(ui.available_width()),
+                );
+                save = name.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if !renaming.opened {
+                    renaming.opened = true;
+                    name.request_focus();
+                    // Typing replaces the old name.
+                    let mut state = egui::text_edit::TextEditState::default();
+                    state
+                        .cursor
+                        .set_char_range(Some(egui::text::CCursorRange::two(
+                            egui::text::CCursor::new(0),
+                            egui::text::CCursor::new(renaming.name.chars().count()),
+                        )));
+                    state.store(ui.ctx(), name.id);
+                }
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let width = (ui.available_width() - 8.0) / 2.0;
+                    save |= ui.add(primary("儲存", width)).clicked();
+                    cancel = ui.add(secondary("取消", width)).clicked();
+                });
+                cancel |= ui.input(|i| i.key_pressed(egui::Key::Escape));
+            });
+        if cancel {
+            self.computers.renaming = None;
+        } else if save && let Some(renaming) = self.computers.renaming.take() {
+            let network = self.network_scope();
+            if let Some(store) = &self.computers.store {
+                self.computers.message =
+                    match store.save_computer(&network, &renaming.id, &renaming.name) {
+                        Ok(()) => String::new(),
+                        Err(error) => format!("無法儲存名稱：{error:#}"),
+                    };
+            }
+        }
+    }
+
+    fn draw_specs_dialog(&mut self, ctx: &egui::Context) {
+        let Some(shown) = &self.computers.showing else {
+            return;
+        };
+        let mut close = false;
+        let dialog = egui::Modal::new(egui::Id::unique("specs-dialog"))
+            .frame(card().inner_margin(24.0))
+            .show(ctx, |ui| {
+                ui.set_width(540.0);
+                ui.spacing_mut().item_spacing.y = 10.0;
+                ui.label(RichText::new("電腦配備").size(20.0).strong());
+                ui.add(egui::Label::new(RichText::new(&shown.title).color(MUTED)).truncate());
+                ui.add_space(4.0);
+                if let Some((specs, at)) = &shown.specs {
+                    for (label, value) in specs.lines() {
+                        ui.horizontal_top(|ui| {
+                            let (label_rect, _) =
+                                ui.allocate_exact_size(vec2(88.0, 20.0), Sense::hover());
+                            ui.painter().text(
+                                label_rect.left_top(),
+                                egui::Align2::LEFT_TOP,
+                                label,
+                                egui::FontId::proportional(15.0),
+                                MUTED,
+                            );
+                            ui.add(egui::Label::new(value).wrap());
+                        });
+                    }
+                    if let Some(at) = at {
+                        let text = format!("{} 連線時的資料", display_time(Some(at)));
+                        ui.label(RichText::new(text).size(13.0).color(MUTED));
+                    }
+                } else {
+                    ui.label(
+                        "還沒有這台電腦的配備資料。兩台都更新到新版後，連線一次就會自動取得；對方也可以在「設定 → 安全性」關閉。",
+                    );
+                }
+                ui.add_space(4.0);
+                close = ui
+                    .add(secondary("關閉", ui.available_width()))
+                    .clicked();
+            });
+        if close || dialog.should_close() {
+            self.computers.showing = None;
+            self.remote_focus = self.controller_started_at.is_some() && self.page == Page::Control;
+        }
+    }
+
+    fn draw_history(&mut self, ui: &mut Ui) {
+        ui.add_space(8.0);
+        let mut clear = false;
+        section_header(ui, "連線紀錄", |ui| {
+            if self.history.clearing {
+                if ui.add(secondary("取消", 88.0)).clicked() {
+                    self.history.clearing = false;
+                }
+                clear = ui.add(danger("確定清除", 104.0)).clicked();
+            } else if ui
+                .add_enabled(
+                    !self.history.records.is_empty(),
+                    secondary("清除紀錄", 104.0),
+                )
+                .clicked()
+            {
+                self.history.clearing = true;
+            }
+        });
+        if clear {
+            let incoming = self.history.incoming;
+            self.history.clearing = false;
+            self.history.note(|history| history.clear(incoming));
+        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            for (incoming, label) in [(true, "誰連到這台"), (false, "我連過誰")] {
+                let selected = self.history.incoming == incoming;
+                let choice = if selected {
+                    primary(label, 136.0)
+                } else {
+                    secondary(label, 136.0)
+                };
+                if ui.add(choice.selected(selected)).clicked() && !selected {
+                    self.history.incoming = incoming;
+                    self.history.clearing = false;
+                    self.history.loaded = None;
+                }
+            }
+        });
+        self.history.refresh();
+        // How long a connection lasts, and what others do in the meantime.
+        ui.ctx().request_repaint_after(Duration::from_secs(1));
+        if !self.history.message.is_empty() {
+            ui.label(RichText::new(&self.history.message).color(DANGER));
+        }
+        if self.history.incoming && self.history.wrong_attempts > 0 {
+            let count = self.history.wrong_attempts;
+            let text = format!("最近 30 天有 {count} 次密碼或驗證碼輸入錯誤。");
+            ui.label(RichText::new(text).color(DANGER));
+        }
+        ui.add_space(4.0);
+        if self.history.records.is_empty() {
+            let rect = equal_row(ui, 1, 96.0)[0];
+            paint_card(ui, rect);
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                if self.history.incoming {
+                    "還沒有人連線到這台電腦。"
+                } else {
+                    "還沒有從這台電腦連線出去。"
+                },
+                egui::FontId::proportional(15.0),
+                MUTED,
+            );
+            return;
+        }
+        ui.spacing_mut().item_spacing.y = 8.0;
+        for record in &self.history.records {
+            draw_record(ui, record);
+        }
+        if self.history.incoming {
+            note(
+                ui,
+                "名稱和 ID 由對方電腦提供，只能用來辨認，不能當作身分證明。",
+            );
+        }
+    }
+
     fn draw_tiles(&mut self, ui: &mut Ui, use_search: bool) {
         if !self.computers.message.is_empty() {
             ui.label(RichText::new(&self.computers.message).color(MUTED));
@@ -629,10 +841,10 @@ impl RemoteDeskApp {
             return;
         }
         ui.spacing_mut().item_spacing.y = GAP;
-        let columns = (((ui.available_width() + GAP) / (150.0 + GAP)) as usize).clamp(1, 6);
+        let columns = (((ui.available_width() + GAP) / (200.0 + GAP)) as usize).clamp(1, 6);
         let tile_width = (ui.available_width() - GAP * (columns - 1) as f32) / columns as f32;
         for row in computers.chunks(columns) {
-            let rects = equal_row(ui, columns, tile_width + 112.0);
+            let rects = equal_row(ui, columns, tile_width * PREVIEW_SHAPE + 112.0);
             for (computer, rect) in row.iter().zip(rects) {
                 self.draw_tile(ui, rect, computer, &network);
             }
@@ -653,7 +865,9 @@ impl RemoteDeskApp {
             None => ("狀態未知", MUTED),
         };
         paint_card(ui, rect);
-        let preview = Rect::from_min_size(rect.min, vec2(rect.width(), rect.width())).shrink(1.0);
+        let preview =
+            Rect::from_min_size(rect.min, vec2(rect.width(), rect.width() * PREVIEW_SHAPE))
+                .shrink(1.0);
         let top_corners = CornerRadius {
             nw: 7,
             ne: 7,
@@ -679,13 +893,12 @@ impl RemoteDeskApp {
         });
         if let Some(texture) = texture {
             let size = texture.size_vec2();
-            let scale = (preview.width() / size.x).min(preview.height() / size.y);
-            let image_rect = Rect::from_center_size(preview.center(), size * scale);
-            ui.painter().image(
-                texture.id(),
-                image_rect,
-                Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
-                Color32::WHITE,
+            // Other screen shapes lose a little at the edges and leave no gap.
+            let scale = (preview.width() / size.x).max(preview.height() / size.y);
+            let shown = preview.size() / (size * scale);
+            ui.painter().add(
+                egui::epaint::RectShape::filled(preview, top_corners, Color32::WHITE)
+                    .with_texture(texture.id(), Rect::from_center_size(pos2(0.5, 0.5), shown)),
             );
         } else {
             monitor_icon(ui.painter(), preview.center(), color);
@@ -708,6 +921,9 @@ impl RemoteDeskApp {
             pos2(rect.right() - 38.0, rect.top() + 6.0),
             vec2(32.0, 32.0),
         );
+        // Readable on any picture.
+        ui.painter()
+            .circle_filled(star.center(), 15.0, Color32::from_white_alpha(225));
         let (star_text, star_color, star_hint) = if computer.favorite {
             ("★", BUSY, "取消收藏")
         } else {
@@ -748,7 +964,6 @@ impl RemoteDeskApp {
                 .clicked()
             {
                 self.controller_target = computer.device_id.clone();
-                self.controller_unattended |= computer.has_password;
                 self.page = Page::Control;
                 self.connect();
             }
@@ -757,9 +972,16 @@ impl RemoteDeskApp {
                 |ui| {
                     ui.set_min_width(120.0);
                     if ui.button("編輯名稱").clicked() {
-                        self.computers.id = computer.device_id.clone();
-                        self.computers.name = computer.name.clone();
-                        self.page = Page::Computers;
+                        // Without a name of its own it shows its ID.
+                        let named = computer.name != computer.device_id;
+                        self.computers.renaming = Some(super::Renaming {
+                            id: computer.device_id.clone(),
+                            name: named.then(|| computer.name.clone()).unwrap_or_default(),
+                            opened: false,
+                        });
+                    }
+                    if ui.button("電腦配備").clicked() {
+                        self.show_specs(&computer.device_id);
                     }
                     if ui.button("複製 ID").clicked() {
                         ui.ctx().copy_text(computer.device_id.clone());
@@ -825,11 +1047,13 @@ impl RemoteDeskApp {
         row(ui, "裝置 ID", |ui| {
             match self.current_id().map(group_id) {
                 Some(id) => {
-                    if ui.add(secondary("複製 ID", 128.0)).clicked() {
+                    let (icon, _) = ui.allocate_exact_size(vec2(36.0, 36.0), Sense::hover());
+                    if copy_button(ui, icon).clicked() {
                         ui.ctx().copy_text(id.replace(' ', ""));
                         self.notice = "已複製裝置 ID".to_owned();
                     }
-                    ui.label(RichText::new(id).strong().color(ACCENT_TEXT));
+                    let font = bold(ui.ctx(), 17.0);
+                    ui.label(RichText::new(id).font(font).color(DEVICE_ID));
                 }
                 None => {
                     ui.label("尚未註冊");
@@ -839,7 +1063,7 @@ impl RemoteDeskApp {
         row(ui, "遠端存取", |ui| {
             self.host_toggle(ui, 128.0);
             dot(ui, self.host_color());
-            ui.label(RichText::new(&self.host_status).color(MUTED));
+            ui.add(egui::Label::new(RichText::new(&self.host_status).color(MUTED)).truncate());
         });
         row(ui, "本機名稱", |ui| {
             ui.add_enabled_ui(idle, |ui| {
@@ -849,6 +1073,7 @@ impl RemoteDeskApp {
                 }
             });
         });
+        #[cfg(windows)]
         row(ui, "開機自動執行", |ui| {
             let mut enabled = self.starts_with_windows;
             if ui
@@ -858,6 +1083,7 @@ impl RemoteDeskApp {
                 self.change_start_with_windows(enabled);
             }
         });
+        #[cfg(windows)]
         row(ui, "關閉視窗時", |ui| {
             let text = "留在背景，讓別人可以繼續連線";
             if ui
@@ -870,14 +1096,21 @@ impl RemoteDeskApp {
         if let Ok(dir) = AppConfig::data_dir() {
             row(ui, "資料位置", |ui| {
                 if ui.add(secondary("開啟資料夾", 128.0)).clicked() {
-                    let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+                    let opener = if cfg!(windows) {
+                        "explorer"
+                    } else if cfg!(target_os = "macos") {
+                        "open"
+                    } else {
+                        "xdg-open"
+                    };
+                    let _ = std::process::Command::new(opener).arg(&dir).spawn();
                 }
                 let path = RichText::new(dir.display().to_string()).color(MUTED);
                 ui.add(egui::Label::new(path).truncate()).on_hover_text(
                     if AppConfig::is_portable() {
                         "可攜模式（資料存於程式旁）"
                     } else {
-                        "本機模式（資料存於目前 Windows 使用者）"
+                        "本機模式（資料存於目前使用者帳號）"
                     },
                 );
             });
@@ -937,17 +1170,41 @@ impl RemoteDeskApp {
 
     fn settings_security(&mut self, ui: &mut Ui) {
         settings_title(ui, "安全性");
-        note(
-            ui,
-            "現場確認隨時可用；設定密碼後亦可使用無人值守。由連線端選擇方式。",
-        );
         let configured = self.config.protected_password.is_some();
+        let before = (self.config.accept_confirmed, self.config.accept_password);
+        row(ui, "連線方式", |ui| {
+            let config = &mut self.config;
+            ui.checkbox(&mut config.accept_confirmed, "由這台電腦確認");
+            ui.checkbox(&mut config.accept_password, "輸入密碼");
+        });
+        let (confirmed, password) = (self.config.accept_confirmed, self.config.accept_password);
+        if (confirmed, password) != before {
+            self.save_config();
+        }
+        let problem = match (confirmed, password && configured) {
+            (true, true) => None,
+            (true, false) if password => Some("尚未設定密碼，別人只能等這台電腦確認後才能連線。"),
+            (true, false) => None,
+            (false, true) => None,
+            (false, false) => {
+                Some("目前沒有人能連線到這台電腦，請設定密碼或勾選「由這台電腦確認」。")
+            }
+        };
+        match problem {
+            Some(problem) => {
+                ui.label(RichText::new(problem).color(DANGER));
+            }
+            None => note(
+                ui,
+                "對方輸入 ID 後，這台電腦會詢問是否同意；知道密碼的人可以直接連線。",
+            ),
+        }
         row(ui, "密碼狀態", |ui| {
-            dot(ui, if configured { ONLINE } else { MUTED });
+            dot(ui, if configured { ONLINE } else { DANGER });
             ui.label(if configured {
-                "已設定"
+                RichText::new("已設定")
             } else {
-                "尚未設定"
+                RichText::new("尚未設定").color(DANGER)
             });
         });
         row(ui, "新密碼", |ui| {
@@ -989,13 +1246,33 @@ impl RemoteDeskApp {
         });
         note(
             ui,
-            "密碼以 Windows DPAPI 加密，只有目前的 Windows 使用者能讀取。",
+            if cfg!(windows) {
+                "密碼以 Windows DPAPI 加密。"
+            } else {
+                "密碼以目前使用者的本機金鑰加密。"
+            },
         );
+        note(ui, "密碼可使用英文、數字及符號，大小寫和空白都會保留。");
+        ui.add_space(12.0);
+        row(ui, "電腦配備", |ui| {
+            let text = "讓連線進來的人看到這台電腦的配備";
+            if ui.checkbox(&mut self.config.share_specs, text).changed() {
+                self.save_config();
+            }
+            if ui.add(secondary("查看內容", 104.0)).clicked() {
+                self.computers.showing = Some(ShownSpecs {
+                    title: self.config.display_name.clone(),
+                    specs: Some((Specs::of_this_computer(), None)),
+                });
+            }
+        });
         note(
             ui,
-            "密碼可使用英文、數字及符號，大小寫和空白都會保留。設定後選擇密碼無人值守即可連線，無需現場允許。",
+            "只在驗證通過後提供，不包含序號、使用者帳號和已安裝的軟體。",
         );
-        ui.add_space(12.0);
+        if !cfg!(windows) {
+            return;
+        }
         row(ui, "複製與貼上", |ui| {
             let text = "連線時共用剪貼簿，可互相複製檔案和文字";
             if ui
@@ -1102,6 +1379,9 @@ impl RemoteDeskApp {
                     };
                     if ui.add(secondary(label, 104.0)).clicked() {
                         self.actual_size = !self.actual_size;
+                    }
+                    if ui.add(secondary("電腦配備", 104.0)).clicked() {
+                        self.show_specs(&self.controller_target.clone());
                     }
                 });
             });
@@ -1411,6 +1691,99 @@ fn paint_card(ui: &Ui, rect: Rect) {
     );
 }
 
+/// One connection: who, when, and how it went.
+fn draw_record(ui: &mut Ui, record: &Record) {
+    let rect = equal_row(ui, 1, 64.0)[0];
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    paint_card(ui, rect);
+    let inner = rect.shrink2(vec2(16.0, 9.0));
+    let (result, color) = match record.outcome {
+        Outcome::Waiting => ("等待確認".to_owned(), BUSY),
+        Outcome::Connected if record.open => {
+            let length = record.connected.map(|start| chrono::Utc::now() - start);
+            (format!("連線中 {}", duration(length)), CONNECTED)
+        }
+        Outcome::Connected => {
+            let length = record.connected.zip(record.ended);
+            let length = duration(length.map(|(start, end)| end - start));
+            (format!("已連線 {length}"), TEXT)
+        }
+        Outcome::Rejected => ("未獲同意".to_owned(), DANGER),
+        Outcome::Wrong => ("密碼或驗證碼錯誤".to_owned(), DANGER),
+        Outcome::Cancelled => ("未完成".to_owned(), MUTED),
+        Outcome::Failed => ("連線失敗".to_owned(), DANGER),
+    };
+    let id = record.device_id.as_deref().map(group_id);
+    let name = match (&id, record.name.is_empty()) {
+        (_, false) => record.name.clone(),
+        (Some(id), true) => id.clone(),
+        (None, true) => "未提供名稱".to_owned(),
+    };
+    let mut about: Vec<String> = Vec::new();
+    about.extend(id.filter(|id| *id != name));
+    about.extend(record.address.clone());
+    let mut how: Vec<&str> = Vec::new();
+    how.extend(record.by_password.map(|password| match password {
+        true => "密碼",
+        false => "現場確認",
+    }));
+    if record.outcome == Outcome::Connected {
+        how.push(if record.control {
+            "可操控"
+        } else {
+            "僅觀看"
+        });
+    } else if record.outcome != Outcome::Wrong && !record.reason.is_empty() {
+        how.push(&record.reason);
+    }
+    let began = record
+        .began
+        .map(|time| time.with_timezone(&chrono::Local))
+        .map(|time| {
+            (
+                time.format("%Y/%m/%d").to_string(),
+                time.format("%H:%M").to_string(),
+            )
+        })
+        .unwrap_or_default();
+    let time_width = 92.0;
+    let half = (inner.width() - time_width - 2.0 * GAP) / 2.0;
+    let mut left = inner.left();
+    for (width, upper, lower, color) in [
+        (time_width, began.1, began.0, TEXT),
+        (half, name, about.join(" · "), TEXT),
+        (half, result, how.join(" · "), color),
+    ] {
+        let column = Rect::from_min_size(pos2(left, inner.top()), vec2(width, inner.height()));
+        left += width + GAP;
+        let mut column = ui.new_child(
+            UiBuilder::new()
+                .max_rect(column)
+                .layout(Layout::top_down(Align::Min)),
+        );
+        column.spacing_mut().item_spacing.y = 4.0;
+        column.add(egui::Label::new(RichText::new(upper).color(color)).truncate());
+        let lower = RichText::new(lower).size(13.0).color(MUTED);
+        let lower = column.add(egui::Label::new(lower).truncate());
+        if record.outcome == Outcome::Connected && !record.reason.is_empty() {
+            lower.on_hover_text(format!("結束原因：{}", record.reason));
+        }
+    }
+}
+
+fn duration(length: Option<chrono::TimeDelta>) -> String {
+    let Some(seconds) = length.map(|length| length.num_seconds().max(0)) else {
+        return String::new();
+    };
+    match (seconds / 3600, seconds / 60 % 60, seconds % 60) {
+        (0, 0, seconds) => format!("{seconds} 秒"),
+        (0, minutes, seconds) => format!("{minutes} 分 {seconds} 秒"),
+        (hours, minutes, _) => format!("{hours} 小時 {minutes} 分"),
+    }
+}
+
 /// Reserves one row and divides it into `count` rectangles of identical size.
 fn equal_row(ui: &mut Ui, count: usize, height: f32) -> Vec<Rect> {
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
@@ -1434,14 +1807,6 @@ fn card_at(ui: &mut Ui, rect: Rect, contents: impl FnOnce(&mut Ui)) {
     );
     child.spacing_mut().item_spacing.y = 4.0;
     contents(&mut child);
-}
-
-/// Fixed height, so the text below lines up across cards whatever the size.
-fn card_title(ui: &mut Ui, text: RichText) {
-    ui.horizontal(|ui| {
-        ui.set_height(40.0);
-        ui.label(text.strong());
-    });
 }
 
 /// Equal-width slots for two buttons, pinned to the bottom edge of a card.
@@ -1620,9 +1985,10 @@ fn logo(ui: &mut Ui, size: f32) {
             .into_rgba8();
         let size = [image.width() as usize, image.height() as usize];
         let image = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
-        let texture =
-            ui.ctx()
-                .load_texture("open-mydesk-brand", image, egui::TextureOptions::LINEAR);
+        // The picture is far larger than it is shown.
+        let options =
+            egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
+        let texture = ui.ctx().load_texture("open-mydesk-brand", image, options);
         ui.ctx()
             .data_mut(|data| data.insert_temp(id, texture.clone()));
         texture
@@ -1633,6 +1999,38 @@ fn logo(ui: &mut Ui, size: f32) {
         Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
         Color32::WHITE,
     );
+}
+
+/// Thicker letters, which `RichText::strong` does not give.
+fn bold(ctx: &egui::Context, size: f32) -> egui::FontId {
+    let family = egui::FontFamily::Name(BOLD.into());
+    if ctx.fonts(|fonts| fonts.definitions().families.contains_key(&family)) {
+        egui::FontId::new(size, family)
+    } else {
+        egui::FontId::proportional(size)
+    }
+}
+
+/// Two sheets of paper.
+fn copy_button(ui: &mut Ui, rect: Rect) -> egui::Response {
+    let response = ui
+        .interact(rect, ui.scope_id().with("copy-id"), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("複製 ID");
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "複製 ID"));
+    let fill = if response.hovered() || response.has_focus() {
+        HOVER
+    } else {
+        SURFACE
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, 6.0, fill);
+    let stroke = Stroke::new(1.8, TEXT);
+    let sheet = |offset| Rect::from_center_size(rect.center() + offset, vec2(12.0, 14.0));
+    for offset in [vec2(2.5, -2.5), vec2(-2.5, 2.5)] {
+        painter.rect(sheet(offset), 2.5, fill, stroke, egui::StrokeKind::Middle);
+    }
+    response
 }
 
 fn monitor_icon(painter: &egui::Painter, center: egui::Pos2, color: Color32) {
@@ -1715,6 +2113,15 @@ pub fn configure_theme(ctx: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn durations_are_short() {
+        let text = |seconds| duration(Some(chrono::TimeDelta::seconds(seconds)));
+        assert_eq!(text(-3), "0 秒");
+        assert_eq!(text(125), "2 分 5 秒");
+        assert_eq!(text(7384), "2 小時 3 分");
+        assert_eq!(duration(None), "");
+    }
 
     #[test]
     fn device_ids_are_grouped_in_fours() {

@@ -22,7 +22,10 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::clipboard::{self, SystemClipboard};
+use crate::{
+    clipboard::{self, SystemClipboard},
+    specs::Specs,
+};
 
 /// The first byte of these messages; smaller values belong to `video`.
 pub const FIRST_KIND: u8 = 16;
@@ -33,6 +36,8 @@ const FILES: u8 = 18;
 const REQUEST: u8 = 19;
 const DATA: u8 = 20;
 const REFUSED: u8 = 21;
+const ABOUT: u8 = 22;
+const MAX_ABOUT: usize = 32 * 1024;
 
 const MAX_TEXT: usize = 2 * 1024 * 1024;
 const MAX_FILES: usize = 5000;
@@ -110,6 +115,35 @@ pub fn parse_hello(message: &[u8]) -> Option<String> {
     Some(name.chars().filter(|c| !c.is_control()).take(80).collect())
 }
 
+/// What both sides tell about themselves once the session is verified. Earlier
+/// versions ignore it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct About {
+    pub device_id: Option<String>,
+    pub specs: Option<Specs>,
+}
+
+pub fn about_message(about: &About) -> Vec<u8> {
+    let mut message = vec![ABOUT];
+    message.extend(serde_json::to_vec(about).unwrap_or_default());
+    message
+}
+
+pub fn parse_about(message: &[u8]) -> Option<About> {
+    let (kind, json) = message.split_first()?;
+    if *kind != ABOUT || json.len() > MAX_ABOUT {
+        return None;
+    }
+    let about: About = serde_json::from_slice(json).ok()?;
+    Some(About {
+        device_id: about
+            .device_id
+            .and_then(|id| crate::peers::normalize_id(&id).ok()),
+        specs: about.specs.map(Specs::tidied),
+    })
+}
+
 impl Share {
     pub fn new(enabled: bool) -> Arc<Self> {
         let (jobs, receiver) = channel();
@@ -132,6 +166,7 @@ impl Share {
     }
 
     /// Uses the clipboard of Windows. Without this nothing is copied or pasted.
+    #[cfg(windows)]
     pub fn use_system_clipboard(self: &Arc<Self>) {
         *lock(&self.system) = Some(clipboard::start(Arc::downgrade(self)));
     }
@@ -340,6 +375,7 @@ fn offer(share: &Share, content: Copied, session: Option<String>) {
 
 /// All files below the copied ones, or `None` if there are too many.
 fn list(copied: &[PathBuf]) -> Option<(Vec<Entry>, Vec<PathBuf>)> {
+    #[cfg(windows)]
     use std::os::windows::fs::MetadataExt as _;
     let (mut entries, mut files) = (Vec::new(), Vec::new());
     let mut characters = 0;
@@ -370,7 +406,10 @@ fn list(copied: &[PathBuf]) -> Option<(Vec<Entry>, Vec<PathBuf>)> {
             path: name,
             size: if metadata.is_dir() { 0 } else { metadata.len() },
             folder: metadata.is_dir(),
+            #[cfg(windows)]
             modified: metadata.last_write_time(),
+            #[cfg(unix)]
+            modified: 0,
         });
         files.push(path);
         if entries.len() + open.len() > MAX_FILES || characters > MAX_LIST {

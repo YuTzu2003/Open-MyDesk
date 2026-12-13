@@ -8,33 +8,6 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use directories::ProjectDirs;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Copy, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AccessMode {
-    Onsite,
-    #[default]
-    PasswordAndConfirmation,
-    Unattended,
-}
-
-impl AccessMode {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Onsite => "現場確認（本次驗證碼）",
-            Self::PasswordAndConfirmation => "密碼＋現場確認",
-            Self::Unattended => "密碼驗證後無人值守",
-        }
-    }
-
-    pub fn requires_password(self) -> bool {
-        self != Self::Onsite
-    }
-
-    pub fn requires_confirmation(self) -> bool {
-        self != Self::Unattended
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -43,7 +16,6 @@ pub struct AppConfig {
     pub server_url: String,
     pub device_id: Option<String>,
     pub protected_token: Option<String>,
-    pub access_mode: AccessMode,
     pub protected_password: Option<String>,
     pub display_name: String,
     pub jpeg_quality: u8,
@@ -55,6 +27,14 @@ pub struct AppConfig {
     /// Closing the window leaves this computer reachable.
     pub run_in_background: bool,
     pub share_clipboard: bool,
+    /// Tells whoever is connected what this computer is made of.
+    pub share_specs: bool,
+    /// Who may connect: whoever is confirmed at this computer, and whoever knows
+    /// its password.
+    pub accept_confirmed: bool,
+    pub accept_password: bool,
+    /// Whether Windows was asked for permission to take over Remote Desktop.
+    pub take_over_asked: bool,
 }
 
 impl Default for AppConfig {
@@ -65,7 +45,6 @@ impl Default for AppConfig {
             server_url: "ws://127.0.0.1:9001".to_owned(),
             device_id: None,
             protected_token: None,
-            access_mode: AccessMode::Onsite,
             protected_password: None,
             display_name: computer_name(),
             jpeg_quality: 55,
@@ -74,6 +53,10 @@ impl Default for AppConfig {
             guest: false,
             run_in_background: true,
             share_clipboard: true,
+            share_specs: true,
+            accept_confirmed: true,
+            accept_password: true,
+            take_over_asked: false,
         }
     }
 }
@@ -160,11 +143,6 @@ impl AppConfig {
         } else {
             Self::default()
         };
-        // The old combined mode is no longer offered. Preserve the requirement
-        // for on-site approval; never silently enable unattended access.
-        if config.access_mode == AccessMode::PasswordAndConfirmation {
-            config.access_mode = AccessMode::Onsite;
-        }
         // The name every computer had before, which told them nothing apart.
         if config.display_name == UNNAMED {
             config.display_name = computer_name();
@@ -240,13 +218,28 @@ impl AppConfig {
     }
 }
 
+#[cfg(unix)]
+#[path = "unix/secrets.rs"]
+mod secrets;
+#[cfg(unix)]
+pub(crate) use secrets::{protect_text, reveal_text};
+
 const UNNAMED: &str = "Windows 電腦";
 
 fn computer_name() -> String {
-    std::env::var("COMPUTERNAME").unwrap_or_else(|_| UNNAMED.to_owned())
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| {
+            if cfg!(windows) {
+                UNNAMED.into()
+            } else {
+                std::env::consts::OS.into()
+            }
+        })
 }
 
 /// Reverses `protect_text`, for the same Windows user only.
+#[cfg(windows)]
 pub(crate) fn reveal_text(value: &str) -> Result<String> {
     let protected = STANDARD.decode(value).context("decode protected setting")?;
     let clear = windows_dpapi::decrypt_data(&protected, windows_dpapi::Scope::User, None)
@@ -254,6 +247,7 @@ pub(crate) fn reveal_text(value: &str) -> Result<String> {
     String::from_utf8(clear).context("protected setting is not UTF-8")
 }
 
+#[cfg(windows)]
 pub(crate) fn protect_text(value: &str) -> Result<String> {
     let protected = windows_dpapi::encrypt_data(value.as_bytes(), windows_dpapi::Scope::User, None)
         .context("protect setting with Windows DPAPI")?;

@@ -225,6 +225,7 @@ async fn serve_peer(
     mut outbound: mpsc::UnboundedReceiver<Outbound>,
     events: &std_mpsc::Sender<NetEvent>,
 ) -> Result<()> {
+    let address = socket.get_ref().peer_addr().ok().map(|peer| peer.ip());
     let (mut tx, mut rx) = socket.split();
     let first = tokio::time::timeout(Duration::from_secs(5), rx.next()).await;
     let Some(Ok(Message::Text(text))) = first.ok().flatten() else {
@@ -254,6 +255,7 @@ async fn serve_peer(
         session_id: session_id.clone(),
         controller_name,
         unattended,
+        address,
     }));
     let mut allowed = false;
     loop {
@@ -267,6 +269,7 @@ async fn serve_peer(
                             if accepted { allowed = allow_control; Some(ServerMessage::SessionAccepted { session_id: id, allow_control }) }
                             else { Some(ServerMessage::SessionRejected { session_id: id, reason: reason.unwrap_or_else(|| "被控端拒絕了連線".into()) }) }
                         },
+                        ClientMessage::SessionOptions { session_id: id, password, confirm } if id == session_id => Some(ServerMessage::SessionOptions { session_id: id, password, confirm }),
                         ClientMessage::SessionReady { session_id: id, host_pake_message, secret_kind } if id == session_id => Some(ServerMessage::SessionReady { session_id: id, host_pake_message, secret_kind }),
                         ClientMessage::SessionActive { session_id: id } if id == session_id => {
                             let active = ServerMessage::SessionActive { session_id: id, allow_control: allowed };
@@ -443,7 +446,12 @@ mod tests {
         let next = crate::client::spawn_lan_controller("ABCDEF123456".into(), "next".into(), false);
         let second = loop {
             match host.events.recv_timeout(Duration::from_secs(5)).unwrap() {
-                NetEvent::Server(ServerMessage::SessionOffer { session_id, .. }) => {
+                NetEvent::Server(ServerMessage::SessionOffer {
+                    session_id,
+                    address,
+                    ..
+                }) => {
+                    assert!(address.is_some());
                     break session_id;
                 }
                 _ => continue,

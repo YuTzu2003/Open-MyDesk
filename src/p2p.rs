@@ -51,7 +51,6 @@ pub struct Event {
 }
 
 pub struct DirectSession {
-    pub session_id: String,
     pub packets: mpsc::Sender<Vec<u8>>,
     pub peer: Option<oneshot::Sender<PeerInfo>>,
     task: tokio::task::JoinHandle<()>,
@@ -66,15 +65,13 @@ impl Drop for DirectSession {
 pub fn spawn(session_id: String, host: bool, events: mpsc::Sender<Event>) -> DirectSession {
     let (packets, rx) = mpsc::channel(4);
     let (peer, peer_rx) = oneshot::channel();
-    let sid = session_id.clone();
     let task = tokio::spawn(async move {
         // Unit tests use real QUIC sockets on loopback, never external STUN.
-        if let Err(error) = run(&sid, host, peer_rx, rx, &events, !cfg!(test)).await {
-            let _ = events.send(Event { session_id: sid, kind: EventKind::Failed(format!("P2P 直連失敗：{error:#}。未使用中繼；請確認 UDP 防火牆、NAT 或改用同一區網。")) }).await;
+        if let Err(error) = run(&session_id, host, peer_rx, rx, &events, !cfg!(test)).await {
+            let _ = events.send(Event { session_id, kind: EventKind::Failed(format!("P2P 直連失敗：{error:#}。未使用中繼；請確認 UDP 防火牆、NAT 或改用同一區網。")) }).await;
         }
     });
     DirectSession {
-        session_id,
         packets,
         peer: Some(peer),
         task,

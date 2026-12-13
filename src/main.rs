@@ -20,6 +20,7 @@ use remotedesk::{
     client::{self, ClientHandle, NetEvent, Outbound},
     config::AppConfig,
     crypto::SecureChannel,
+    history::{self, History, Outcome},
     lan,
     peers::{self, PeerStore},
     protocol::{
@@ -27,13 +28,15 @@ use remotedesk::{
         ServerMessage, encode_relay_frame,
     },
     session::{self, in_remote_desktop, screen_available},
-    share::{self, Share},
+    share::{self, About, Share},
+    specs::Specs,
     video::VideoSettings,
 };
 use spake2::{Ed25519Group, Identity, Password, Spake2};
 use uuid::Uuid;
 
 mod media;
+#[cfg_attr(unix, path = "unix/tray.rs")]
 mod tray;
 mod ui;
 
@@ -45,6 +48,7 @@ type SharedCrypto = Arc<Mutex<HashMap<String, SecureChannel>>>;
 enum Page {
     Control,
     Computers,
+    History,
     Settings,
 }
 
@@ -54,7 +58,78 @@ struct Presence {
     checked: Instant,
 }
 
+/// The small window that gives a saved computer another name.
+struct Renaming {
+    id: String,
+    name: String,
+    opened: bool,
+}
+
+/// The small window that tells what a computer is made of.
+struct ShownSpecs {
+    title: String,
+    /// With the time they are from, unless they are from this moment.
+    specs: Option<(Specs, Option<String>)>,
+}
+
+struct HistoryUi {
+    store: Option<History>,
+    incoming: bool,
+    records: Vec<history::Record>,
+    wrong_attempts: u32,
+    loaded: Option<Instant>,
+    clearing: bool,
+    message: String,
+}
+
+impl HistoryUi {
+    fn new() -> Self {
+        let store = AppConfig::data_dir().and_then(|dir| {
+            History::open(&dir.join("computers.sqlite3"), &dir.join("events.jsonl"))
+        });
+        let (store, message) = match store {
+            Ok(store) => (Some(store), String::new()),
+            Err(error) => (None, format!("連線紀錄無法開啟：{error:#}")),
+        };
+        Self {
+            store,
+            incoming: true,
+            records: Vec::new(),
+            wrong_attempts: 0,
+            loaded: None,
+            clearing: false,
+            message,
+        }
+    }
+
+    /// Something happened that is worth remembering.
+    fn note(&mut self, action: impl FnOnce(&History) -> Result<()>) {
+        if let Some(store) = &self.store
+            && let Err(error) = action(store)
+        {
+            self.message = format!("連線紀錄無法儲存：{error:#}");
+        }
+        self.loaded = None;
+    }
+
+    fn refresh(&mut self) {
+        let recent = |loaded: Instant| loaded.elapsed() < Duration::from_secs(5);
+        if self.loaded.is_some_and(recent) {
+            return;
+        }
+        self.loaded = Some(Instant::now());
+        let Some(store) = &self.store else { return };
+        match store.list(self.incoming, 200) {
+            Ok(records) => self.records = records,
+            Err(error) => self.message = format!("無法讀取連線紀錄：{error:#}"),
+        }
+        self.wrong_attempts = store.wrong_attempts(30).unwrap_or(0);
+    }
+}
+
 struct ComputersUi {
+    renaming: Option<Renaming>,
+    showing: Option<ShownSpecs>,
     store: Option<PeerStore>,
     thumbnails: HashMap<(String, String), Option<TextureHandle>>,
     network: String,
@@ -76,6 +151,8 @@ impl ComputersUi {
             Err(error) => (None, format!("電腦清單無法開啟：{error:#}")),
         };
         Self {
+            renaming: None,
+            showing: None,
             store,
             thumbnails: HashMap::new(),
             message,
@@ -182,6 +259,7 @@ fn connected_status(allow_control: bool) -> &'static str {
 struct RemoteDeskApp {
     ctx: egui::Context,
     computers: ComputersUi,
+    history: HistoryUi,
     direct_peer: Option<String>,
     login: LoginUi,
     config: AppConfig,
@@ -199,24 +277,32 @@ struct RemoteDeskApp {
     host_previous: Option<HostSession>,
     /// Whether a controller may end Windows Remote Desktop on this computer.
     can_take_over: Arc<AtomicBool>,
+    /// Whether `can_take_over` is known by now.
+    take_over_known: Arc<AtomicBool>,
     changing_take_over: Option<Receiver<Result<(), String>>>,
     host_code: Option<String>,
     host_auth_deadline: Option<Instant>,
     auth_failures: VecDeque<Instant>,
     host_reregister_attempted: bool,
     controller_target: String,
+    /// Whether this attempt uses the password instead of asking over there.
     controller_unattended: bool,
     controller_secret: String,
     /// Typed or remembered, for when the host asks for it.
     controller_password: Option<String>,
-    /// The dialog that is open from asking for a password until connected.
-    /// Inside, whether the connection was tried already.
-    connecting: Option<bool>,
+    /// Whether the dialog is open that accompanies connecting.
+    connecting: bool,
+    /// Whether the host accepts its password, and whether someone can confirm.
+    controller_options: Option<(bool, bool)>,
     /// The one in use, to be kept if it turns out to be right.
     controller_used_password: Option<String>,
     remember_password: bool,
     /// The name of the host, once it told that it can copy and paste.
     controller_hello: Option<String>,
+    /// What the host told about itself.
+    controller_about: Option<About>,
+    /// The entry of this attempt in the history.
+    controller_attempt: Option<String>,
     controller_ready: Option<ControllerReady>,
     controller_session_id: Option<String>,
     controller_allow_control: bool,
@@ -477,7 +563,7 @@ impl RemoteDeskApp {
             }
         }
         let crypto = SharedCrypto::default();
-        let share = Share::new(config.share_clipboard);
+        let share = Share::new(cfg!(windows) && config.share_clipboard);
         let host_media = HostMedia::new(
             crypto.clone(),
             share.clone(),
@@ -487,6 +573,7 @@ impl RemoteDeskApp {
         Self {
             ctx,
             computers: ComputersUi::new(),
+            history: HistoryUi::new(),
             direct_peer: None,
             login: LoginUi::new(),
             config,
@@ -502,19 +589,23 @@ impl RemoteDeskApp {
             host_session: None,
             host_previous: None,
             can_take_over: Arc::default(),
+            take_over_known: Arc::default(),
             changing_take_over: None,
             host_code: None,
             host_auth_deadline: None,
             auth_failures: VecDeque::new(),
             host_reregister_attempted: false,
             controller_target: String::new(),
-            controller_unattended: true,
+            controller_unattended: false,
             controller_secret: String::new(),
             controller_password: None,
-            connecting: None,
+            connecting: false,
+            controller_options: None,
             controller_used_password: None,
             remember_password: false,
             controller_hello: None,
+            controller_about: None,
+            controller_attempt: None,
             controller_ready: None,
             controller_session_id: None,
             controller_allow_control: false,
@@ -614,7 +705,11 @@ impl RemoteDeskApp {
         }
         *lock(&self.host_media.outbound) = None;
         self.host_pake = None;
-        self.incoming_offer = None;
+        if let Some(offer) = self.incoming_offer.take() {
+            self.history.note(|history| {
+                history.end(&offer.session_id, Outcome::Cancelled, "已暫停遠端存取")
+            });
+        }
         self.host_code = None;
         self.host_auth_deadline = None;
         self.host_status = "已暫停接受連線".to_owned();
@@ -652,8 +747,23 @@ impl RemoteDeskApp {
         self.relay_rtt_ms = None;
         self.controller_secret.clear();
         self.controller_hello = None;
+        self.controller_about = None;
+        let attempt = Uuid::new_v4().to_string();
+        let name = self.computer_name(&target).unwrap_or_default();
+        let by_password = self.controller_unattended;
+        self.history.note(|history| {
+            history.begin(&attempt, false, &name, Some(&target), None)?;
+            if by_password {
+                history.method(&attempt, true)?;
+            }
+            Ok(())
+        });
+        self.controller_attempt = Some(attempt);
         self.controller_used_password = None;
-        self.connecting = Some(true);
+        self.connecting = true;
+        if !self.controller_unattended {
+            self.controller_options = None;
+        }
         self.clear_remote_screen();
         let client = if self.config.lan_mode {
             client::spawn_lan_controller(
@@ -684,7 +794,42 @@ impl RemoteDeskApp {
         );
     }
 
+    /// Only the first call for an attempt counts, so a reason goes before
+    /// `stop_controller`.
+    fn end_attempt(&mut self, outcome: Outcome, reason: &str) {
+        if let Some(attempt) = self.controller_attempt.take() {
+            self.history
+                .note(|history| history.end(&attempt, outcome, reason));
+        }
+    }
+
+    fn fail_controller(&mut self, outcome: Outcome, reason: String) {
+        self.end_attempt(outcome, &reason);
+        self.stop_controller();
+        self.controller_status = reason;
+    }
+
+    /// The name of a saved computer, if it has one.
+    fn computer_name(&self, id: &str) -> Option<String> {
+        let computers = self.computers.store.as_ref()?;
+        let computers = computers.computers(&self.network_scope()).ok()?;
+        let computer = computers.into_iter().find(|c| c.device_id == id)?;
+        Some(computer.name).filter(|name| name != id)
+    }
+
+    fn show_specs(&mut self, id: &str) {
+        let store = self.computers.store.as_ref();
+        let specs = store.and_then(|store| store.specs(&self.network_scope(), id).ok()?);
+        self.computers.showing = Some(ShownSpecs {
+            title: self.computer_name(id).unwrap_or_else(|| id.to_owned()),
+            specs: specs.map(|(specs, at)| (specs, Some(at))),
+        });
+        // The keyboard and mouse belong to this window until it is closed.
+        self.release_controller_inputs();
+    }
+
     fn stop_controller(&mut self) {
+        self.end_attempt(Outcome::Cancelled, "由這台電腦中斷");
         self.release_controller_inputs();
         self.leave_share();
         self.clear_crypto_for_controller();
@@ -708,55 +853,52 @@ impl RemoteDeskApp {
         self.clear_crypto_for_controller();
     }
 
-    /// Connects to `controller_target`, or asks for its password first. The
-    /// host is not kept waiting while someone types.
+    /// Connects to `controller_target`. Without a remembered password this asks
+    /// the other side to confirm, while the password can be typed instead.
     fn connect(&mut self) {
-        let target = match peers::normalize_id(&self.controller_target) {
-            Ok(id) => id,
-            Err(error) => {
-                self.controller_status = error.to_string();
-                return;
-            }
-        };
-        self.controller_password = self.saved_password(&target);
-        self.remember_password = self.controller_password.is_some();
-        self.controller_secret.clear();
-        if self.controller_unattended && self.controller_password.is_none() {
+        if let Ok(target) = peers::normalize_id(&self.controller_target) {
             self.controller_target = target;
-            self.connecting = Some(false);
-        } else {
-            self.start_controller();
         }
+        self.controller_options = None;
+        self.controller_password = self.saved_password();
+        self.controller_unattended = self.controller_password.is_some();
+        self.remember_password = self.controller_unattended;
+        self.start_controller();
     }
 
-    /// What was typed into the dialog: the password, or the code shown over there.
+    /// What was typed into the dialog: the code shown over there, or the
+    /// password. Nothing at all asks the other side to confirm once more.
     fn submit_secret(&mut self) {
         if self.controller_ready.is_some() {
             self.authenticate_controller();
-        } else if self.controller_client.is_none() && !self.controller_secret.is_empty() {
-            self.controller_password = Some(std::mem::take(&mut self.controller_secret));
-            self.start_controller();
+            return;
         }
+        let typed = std::mem::take(&mut self.controller_secret);
+        if typed.is_empty() && self.controller_client.is_some() {
+            return;
+        }
+        if self.controller_client.is_some() {
+            self.stop_controller();
+        }
+        self.controller_unattended = !typed.is_empty();
+        self.controller_password = Some(typed).filter(|typed| !typed.is_empty());
+        self.start_controller();
     }
 
     fn cancel_connecting(&mut self) {
         if self.controller_client.is_some() {
             self.stop_controller();
         }
-        self.connecting = None;
+        self.connecting = false;
         self.controller_password = None;
         self.controller_secret.clear();
         self.controller_status = "尚未連線".to_owned();
     }
 
-    /// Only when a password is going to be asked for.
-    fn saved_password(&self, target: &str) -> Option<String> {
+    fn saved_password(&self) -> Option<String> {
         let store = self.computers.store.as_ref()?;
-        store
-            .password(&self.network_scope(), target)
-            .ok()
-            .flatten()
-            .filter(|_| self.controller_unattended)
+        let password = store.password(&self.network_scope(), &self.controller_target);
+        password.ok().flatten()
     }
 
     /// Runs `action` on the list of computers, whose errors appear above it.
@@ -780,12 +922,43 @@ impl RemoteDeskApp {
             return;
         };
         self.remember(|store, network, id| store.suggest_name(network, id, &name));
+        if let Some(attempt) = &self.controller_attempt
+            && self.computer_name(&self.controller_target).as_ref() == Some(&name)
+        {
+            let name = Some(name.as_str());
+            self.history
+                .note(|history| history.identify(attempt, name, None));
+        }
         if let Some(client) = &self.controller_client
             && self.controller_allow_control
         {
             let send = share_sender(&self.crypto, &client.outbound, &session);
             // Files are often copied first and the connection made after.
             self.share.connect(&session, send, true);
+        }
+    }
+
+    /// Tells the host who this is, and keeps what the host told.
+    fn introduce(&mut self) {
+        // Versions that say nothing themselves might not bear this message.
+        let spoke = self.controller_hello.is_some() || self.controller_about.is_some();
+        let (Some(session), true) = (
+            self.controller_session_id.clone(),
+            self.controller_started_at.is_some() && spoke,
+        ) else {
+            return;
+        };
+        let about = self.controller_about.as_ref();
+        if let Some(specs) = about.and_then(|about| about.specs.clone()) {
+            self.remember(|store, network, id| store.set_specs(network, id, &specs));
+        }
+        let id = self.current_id().map(str::to_owned);
+        if let (Some(client), Some(_)) = (&self.controller_client, &id) {
+            let about = share::about_message(&About {
+                device_id: id,
+                specs: None,
+            });
+            media::send(&self.crypto, &client.outbound, &session, &about);
         }
     }
 
@@ -856,6 +1029,8 @@ impl RemoteDeskApp {
             allow_control,
             state,
         });
+        self.history
+            .note(|history| history.method(&offer.session_id, offer.unattended));
         self.host_previous = self.host_session.take();
         self.host_session = Some(HostSession {
             session_id: offer.session_id.clone(),
@@ -894,6 +1069,8 @@ impl RemoteDeskApp {
             allow_control: false,
             reason: Some(reason.to_owned()),
         });
+        self.history
+            .note(|history| history.end(session_id, Outcome::Rejected, reason));
         let _ = audit::log_event(
             self.config.device_id.as_deref(),
             Some(session_id),
@@ -973,6 +1150,16 @@ impl RemoteDeskApp {
                     continue;
                 }
                 AppEvent::Hello(..) => continue,
+                AppEvent::About(session_id, about) => {
+                    let known = self.host_session.as_ref().is_some_and(|session| {
+                        session.session_id == session_id && session.authenticated
+                    });
+                    if let (true, Some(id)) = (known, about.device_id) {
+                        self.history
+                            .note(|history| history.identify(&session_id, None, Some(&id)));
+                    }
+                    continue;
+                }
             };
             if matches!(event, NetEvent::Stopped) {
                 self.end_host_sessions("網路服務已停止", "網路服務已停止");
@@ -998,11 +1185,21 @@ impl RemoteDeskApp {
                     if self.controller_session_id.as_ref() == Some(&session_id) {
                         self.controller_hello = Some(name);
                         self.join_share();
+                        self.introduce();
+                    }
+                    continue;
+                }
+                AppEvent::About(session_id, about) => {
+                    if self.controller_session_id.as_ref() == Some(&session_id) {
+                        self.controller_about = Some(about);
+                        self.introduce();
                     }
                     continue;
                 }
             };
             if matches!(event, NetEvent::Stopped) {
+                let reason = self.controller_status.clone();
+                self.end_attempt(Outcome::Failed, &reason);
                 self.release_controller_inputs();
                 self.leave_share();
                 self.controller_client = None;
@@ -1033,7 +1230,13 @@ impl RemoteDeskApp {
 
     fn handle_host_event(&mut self, ctx: &egui::Context, event: NetEvent) {
         match event {
-            NetEvent::DirectConnected(_) => {
+            NetEvent::DirectConnected(peer) => {
+                if let Some(session) = &self.host_session
+                    && session.started_at.is_none()
+                {
+                    let (id, address) = (&session.session_id, peer.ip().to_string());
+                    self.history.note(|history| history.address(id, &address));
+                }
                 self.host_status = "P2P 通道已建立，等待密碼／驗證碼驗證".into()
             }
             NetEvent::DirectRtt(_) => {}
@@ -1063,7 +1266,13 @@ impl RemoteDeskApp {
                     session_id,
                     controller_name,
                     unattended,
+                    address,
                 } => {
+                    let address = address.map(|address| address.to_string());
+                    self.history.note(|history| {
+                        let address = address.as_deref();
+                        history.begin(&session_id, true, &controller_name, None, address)
+                    });
                     self.prune_auth_failures();
                     if self.auth_failures.len() >= 5 {
                         self.reject_offer(&session_id, "驗證嘗試過多，請稍後再試");
@@ -1079,17 +1288,44 @@ impl RemoteDeskApp {
                         .host_session
                         .as_ref()
                         .is_some_and(|session| session.started_at.is_none());
-                    if hidden && !offer.unattended {
-                        let reason = "對方電腦目前沒有畫面，無法現場確認，請改用「密碼無人值守」";
-                        self.reject_offer(&offer.session_id, reason);
-                    } else if hidden && !self.can_take_over.load(Ordering::Relaxed) {
+                    let password =
+                        self.config.accept_password && self.config.protected_password.is_some();
+                    // Nobody can see a question on a screen that is not there.
+                    let confirm = self.config.accept_confirmed && !hidden;
+                    if hidden && !self.can_take_over.load(Ordering::Relaxed) {
                         let reason = "對方電腦正由 Windows 遠端桌面使用。請先在對方的「設定 → 安全性」啟用「接手遠端桌面」";
                         self.reject_offer(&offer.session_id, reason);
-                    } else if verifying || self.incoming_offer.is_some() {
+                    } else if !password && !confirm {
+                        self.reject_offer(
+                            &offer.session_id,
+                            "對方沒有設定密碼，目前也無法在那台電腦上確認",
+                        );
+                    } else if verifying {
                         self.reject_offer(&offer.session_id, "對方正在確認另一個連線，請稍後再試");
                     } else if offer.unattended {
+                        if !password {
+                            let reason = "對方沒有開放密碼連線，只能由對方在那台電腦上確認";
+                            self.reject_offer(&offer.session_id, reason);
+                            return;
+                        }
+                        // Whoever knows the password need not wait for an answer
+                        // to someone else.
+                        if let Some(asking) = self.incoming_offer.take() {
+                            self.reject_offer(&asking.session_id, REPLACED_REASON);
+                        }
                         self.start_host_auth(offer, true);
+                    } else if self.incoming_offer.is_some() {
+                        self.reject_offer(&offer.session_id, "對方正在確認另一個連線，請稍後再試");
                     } else {
+                        self.send_host_control(ClientMessage::SessionOptions {
+                            session_id: offer.session_id.clone(),
+                            password,
+                            confirm,
+                        });
+                        if !confirm {
+                            // It comes back with the password.
+                            return;
+                        }
                         self.incoming_offer = Some(offer);
                         self.host_status = "等待現場確認".to_owned();
                         self.show_window(ctx);
@@ -1151,6 +1387,7 @@ impl RemoteDeskApp {
                                     }
                                 });
                             }
+                            #[cfg(windows)]
                             if let Some(client) = &self.host_client {
                                 let hello = share::hello_message(&self.config.display_name);
                                 media::send(
@@ -1165,6 +1402,22 @@ impl RemoteDeskApp {
                                     self.share.connect(id, send, false);
                                 }
                             }
+                            if let Some(client) = &self.host_client {
+                                let crypto = self.crypto.clone();
+                                let outbound = client.outbound.clone();
+                                let id = session.session_id.clone();
+                                let told = self.config.share_specs;
+                                thread::spawn(move || {
+                                    let about = About {
+                                        device_id: None,
+                                        specs: told.then(Specs::of_this_computer),
+                                    };
+                                    let about = share::about_message(&about);
+                                    media::send(&crypto, &outbound, &id, &about);
+                                });
+                            }
+                            let (id, control) = (&session.session_id, session.allow_control);
+                            self.history.note(|history| history.connected(id, control));
                             self.host_status = connected_status(allow_control).to_owned();
                             let _ = audit::log_event(
                                 self.config.device_id.as_deref(),
@@ -1197,8 +1450,11 @@ impl RemoteDeskApp {
                         self.host_status = reason.clone();
                         self.finish_host_session(&session_id, &reason);
                     } else if self.host_session.is_none() {
-                        self.host_status = reason;
+                        self.host_status = reason.clone();
                     }
+                    // A question that was never answered.
+                    self.history
+                        .note(|history| history.end(&session_id, Outcome::Cancelled, &reason));
                 }
                 ServerMessage::VersionMismatch { .. } => self.host_status = "版本不相容".to_owned(),
                 ServerMessage::Error { message } => {
@@ -1233,6 +1489,7 @@ impl RemoteDeskApp {
                 | ServerMessage::Busy { .. }
                 | ServerMessage::SessionWaiting { .. }
                 | ServerMessage::SessionReady { .. }
+                | ServerMessage::SessionOptions { .. }
                 | ServerMessage::DeviceStatus { .. } => {}
             },
             NetEvent::Binary(_) => {}
@@ -1243,6 +1500,11 @@ impl RemoteDeskApp {
         match event {
             NetEvent::DirectConnected(peer) => {
                 self.direct_peer = Some(peer.to_string());
+                if let Some(attempt) = &self.controller_attempt {
+                    let address = peer.ip().to_string();
+                    self.history
+                        .note(|history| history.address(attempt, &address));
+                }
                 self.controller_status = "P2P 直連已建立，請完成驗證".into();
             }
             NetEvent::DirectRtt(ms) => self.relay_rtt_ms = Some(ms),
@@ -1270,11 +1532,25 @@ impl RemoteDeskApp {
                     self.controller_allow_control = allow_control;
                     self.controller_status = "已接受，等待驗證".to_owned();
                 }
+                ServerMessage::SessionOptions {
+                    session_id,
+                    password,
+                    confirm,
+                } => {
+                    if self.controller_session_id.as_ref() == Some(&session_id) {
+                        self.controller_options = Some((password, confirm));
+                    }
+                }
                 ServerMessage::SessionReady {
                     session_id,
                     host_pake_message,
                     secret_kind,
                 } => {
+                    if let Some(attempt) = &self.controller_attempt {
+                        let by_password = matches!(secret_kind, SecretKind::Password);
+                        self.history
+                            .note(|history| history.method(attempt, by_password));
+                    }
                     self.controller_session_id = Some(session_id.clone());
                     self.controller_ready = Some(ControllerReady {
                         session_id,
@@ -1295,7 +1571,7 @@ impl RemoteDeskApp {
                     self.controller_session_id = Some(session_id);
                     self.controller_allow_control = allow_control;
                     self.controller_started_at = Some(Instant::now());
-                    self.connecting = None;
+                    self.connecting = false;
                     self.controller_status = "已連線".to_owned();
                     self.remember(|store, network, id| store.connected(network, id));
                     if let Some(password) = self.controller_used_password.take() {
@@ -1304,7 +1580,12 @@ impl RemoteDeskApp {
                             store.set_password(network, id, keep.as_deref())
                         });
                     }
+                    if let Some(attempt) = &self.controller_attempt {
+                        self.history
+                            .note(|history| history.connected(attempt, allow_control));
+                    }
                     self.join_share();
+                    self.introduce();
                     // Control works at once, without clicking the picture first.
                     self.remote_focus = allow_control;
                     self.ime_composing = false;
@@ -1322,8 +1603,7 @@ impl RemoteDeskApp {
                     );
                 }
                 ServerMessage::SessionRejected { session_id, reason } => {
-                    self.stop_controller();
-                    self.controller_status = reason;
+                    self.fail_controller(Outcome::Rejected, reason);
                     self.controller_ready = None;
                     self.controller_session_id = None;
                     self.clear_crypto(&session_id);
@@ -1336,8 +1616,7 @@ impl RemoteDeskApp {
                     );
                 }
                 ServerMessage::SessionEnded { session_id, reason } => {
-                    self.stop_controller();
-                    self.controller_status = reason;
+                    self.fail_controller(Outcome::Failed, reason);
                     self.controller_started_at = None;
                     self.controller_ready = None;
                     self.release_controller_inputs();
@@ -1351,18 +1630,15 @@ impl RemoteDeskApp {
                         Some(time) => format!("裝置 {device_id} 離線，最後上線：{time}"),
                         None => format!("找不到裝置 {device_id}"),
                     };
-                    self.stop_controller();
-                    self.controller_status = reason;
+                    self.fail_controller(Outcome::Failed, reason);
                 }
                 ServerMessage::Busy { device_id } => {
                     let reason = format!("裝置 {device_id} 正在使用中");
-                    self.stop_controller();
-                    self.controller_status = reason;
+                    self.fail_controller(Outcome::Failed, reason);
                 }
                 ServerMessage::VersionMismatch { .. } => {
                     let reason = "協調服務與桌面程式版本不相容，請同步更新到 P2P 版本";
-                    self.stop_controller();
-                    self.controller_status = reason.into();
+                    self.fail_controller(Outcome::Failed, reason.into());
                 }
                 ServerMessage::DeviceStatus {
                     online,
@@ -1379,8 +1655,7 @@ impl RemoteDeskApp {
                     };
                 }
                 ServerMessage::Error { message } => {
-                    self.stop_controller();
-                    self.controller_status = message;
+                    self.fail_controller(Outcome::Failed, message);
                 }
                 ServerMessage::Pong => {
                     let signal_rtt = self
@@ -1499,6 +1774,7 @@ impl RemoteDeskApp {
                     reason: "密碼或驗證碼錯誤".to_owned(),
                 });
                 // The coordination service does not report back what was closed here.
+                self.end_attempt(Outcome::Wrong, "密碼或驗證碼錯誤");
                 self.stop_controller();
                 self.controller_status = "密碼或驗證碼錯誤，請再試一次".to_owned();
             }
@@ -1549,7 +1825,10 @@ impl RemoteDeskApp {
         let Some(session_id) = self.controller_session_id.clone() else {
             return;
         };
-        if !self.controller_allow_control || self.controller_started_at.is_none() {
+        if !self.controller_allow_control
+            || self.controller_started_at.is_none()
+            || self.computers.showing.is_some()
+        {
             return;
         }
         let events = ctx.input(|input| input.events.clone());
@@ -1753,7 +2032,7 @@ impl RemoteDeskApp {
         if self.controller_client.is_some() {
             self.stop_controller();
         }
-        self.connecting = None;
+        self.connecting = false;
         self.hidden = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
@@ -1806,6 +2085,7 @@ impl RemoteDeskApp {
             (0x11, modifiers.ctrl, self.forwarded_modifiers.ctrl),
             (0x10, modifiers.shift, self.forwarded_modifiers.shift),
             (0x12, modifiers.alt, self.forwarded_modifiers.alt),
+            (0x5b, modifiers.mac_cmd, self.forwarded_modifiers.mac_cmd),
         ] {
             if current != previous {
                 let pressed = current;
@@ -1906,6 +2186,20 @@ impl RemoteDeskApp {
         });
     }
 
+    /// On by default, but Windows wants to be asked. Only once, and only while
+    /// someone is looking.
+    fn ask_to_take_over(&mut self) {
+        let known = self.take_over_known.load(Ordering::Relaxed);
+        if known && !self.config.take_over_asked && self.host_client.is_some() && !self.hidden {
+            self.config.take_over_asked = true;
+            self.save_config();
+            if !self.can_take_over.load(Ordering::Relaxed) {
+                self.change_take_over(true);
+                self.notice = "請在 Windows 的視窗按「是」，以便接手遠端桌面".to_owned();
+            }
+        }
+    }
+
     fn poll_take_over_setting(&mut self) {
         let Some(receiver) = &self.changing_take_over else {
             return;
@@ -1976,6 +2270,12 @@ impl RemoteDeskApp {
             } else {
                 if self.host_auth_deadline.is_some() {
                     self.auth_failures.push_back(Instant::now());
+                    // It answered with something, but could not go on.
+                    if self.host_pake.is_none() {
+                        self.history.note(|history| {
+                            history.end(session_id, Outcome::Wrong, "密碼或驗證碼錯誤")
+                        });
+                    }
                 }
                 self.log_ended_session(&session, result);
                 // Nothing changed for the one in control.
@@ -1999,7 +2299,9 @@ impl RemoteDeskApp {
         self.log_ended_session(session, result);
     }
 
-    fn log_ended_session(&self, session: &HostSession, result: &str) {
+    fn log_ended_session(&mut self, session: &HostSession, result: &str) {
+        self.history
+            .note(|history| history.end(&session.session_id, Outcome::Cancelled, result));
         let _ = audit::log_event(
             self.config.device_id.as_deref(),
             Some(&session.session_id),
@@ -2076,6 +2378,7 @@ impl eframe::App for RemoteDeskApp {
             self.notice = notice;
         }
         self.handle_window(ctx);
+        self.ask_to_take_over();
         // Messages of the network wake the app up by themselves.
         let pause = if self.hidden { 500 } else { 100 };
         ctx.request_repaint_after(Duration::from_millis(pause));
@@ -2325,6 +2628,7 @@ fn share_sender(
 
 fn main() -> eframe::Result {
     let background = std::env::args().any(|argument| argument == session::BACKGROUND);
+    #[cfg(windows)]
     let instance =
         match AppConfig::data_dir().and_then(|data| session::Instance::claim(&data, background)) {
             Ok(Some(instance)) => Some(instance),
@@ -2355,19 +2659,24 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             ui::configure_theme(&cc.egui_ctx);
-            configure_chinese_font(&cc.egui_ctx);
+            configure_fonts(&cc.egui_ctx);
             let mut app = RemoteDeskApp::load(cc.egui_ctx.clone());
+            #[cfg(windows)]
             app.share.use_system_clipboard();
             app.starts_with_windows = session::starts_with_windows();
             let (asked, ctx) = (app.asked.clone(), cc.egui_ctx.clone());
-            app.tray = tray::start(move |action| {
-                match action {
-                    tray::Action::Open => &asked.open,
-                    tray::Action::Quit => &asked.quit,
-                }
-                .store(true, Ordering::Relaxed);
-                ctx.request_repaint();
-            });
+            #[cfg(windows)]
+            {
+                app.tray = tray::start(move |action| {
+                    match action {
+                        tray::Action::Open => &asked.open,
+                        tray::Action::Quit => &asked.quit,
+                    }
+                    .store(true, Ordering::Relaxed);
+                    ctx.request_repaint();
+                });
+            }
+            #[cfg(windows)]
             if let Some(instance) = instance {
                 let (asked, ctx) = (app.asked.clone(), cc.egui_ctx.clone());
                 thread::spawn(move || {
@@ -2385,35 +2694,70 @@ fn main() -> eframe::Result {
                 }
             }
             let can_take_over = app.can_take_over.clone();
+            let known = app.take_over_known.clone();
             thread::spawn(move || {
                 can_take_over.store(session::can_take_over(), Ordering::Relaxed);
+                known.store(true, Ordering::Relaxed);
             });
             Ok(Box::new(app))
         }),
     )
 }
 
-fn configure_chinese_font(ctx: &egui::Context) {
+/// Font family of text in thick letters.
+const BOLD: &str = "bold";
+
+fn configure_fonts(ctx: &egui::Context) {
     let windows = std::env::var_os("WINDIR").unwrap_or_else(|| "C:\\Windows".into());
     let font_dir = std::path::PathBuf::from(windows).join("Fonts");
-    for name in ["msjh.ttc", "msyh.ttc", "simsun.ttc"] {
-        if let Ok(bytes) = std::fs::read(font_dir.join(name)) {
-            let mut fonts = egui::FontDefinitions::default();
-            fonts.font_data.insert(
-                "windows_cjk".to_owned(),
-                egui::FontData::from_owned(bytes).into(),
-            );
-            for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-                fonts
-                    .families
-                    .entry(family)
-                    .or_default()
-                    .push("windows_cjk".to_owned());
-            }
-            ctx.set_fonts(fonts);
-            break;
+    #[cfg(windows)]
+    let candidates = ["msjh.ttc", "msyh.ttc", "simsun.ttc"];
+    #[cfg(target_os = "macos")]
+    let candidates = [
+        "/System/Library/Fonts/PingFang.ttc",
+        "/System/Library/Fonts/STHeiti Medium.ttc",
+    ];
+    #[cfg(target_os = "linux")]
+    let candidates = ["/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"];
+    #[cfg(windows)]
+    let bold = ["segoeuib.ttf", "arialbd.ttf"];
+    #[cfg(target_os = "macos")]
+    let bold = ["/System/Library/Fonts/Supplemental/Arial Bold.ttf"];
+    #[cfg(target_os = "linux")]
+    let bold = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+    ];
+    let first = |names: &[&str]| {
+        names
+            .iter()
+            .find_map(|name| std::fs::read(font_dir.join(name)).ok())
+    };
+    let mut fonts = egui::FontDefinitions::default();
+    if let Some(bytes) = first(&candidates) {
+        fonts.font_data.insert(
+            "windows_cjk".to_owned(),
+            egui::FontData::from_owned(bytes).into(),
+        );
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            fonts
+                .families
+                .entry(family)
+                .or_default()
+                .push("windows_cjk".to_owned());
         }
     }
+    let mut thick = fonts.families[&egui::FontFamily::Proportional].clone();
+    if let Some(bytes) = first(&bold) {
+        fonts
+            .font_data
+            .insert(BOLD.to_owned(), egui::FontData::from_owned(bytes).into());
+        thick.insert(0, BOLD.to_owned());
+    }
+    fonts
+        .families
+        .insert(egui::FontFamily::Name(BOLD.into()), thick);
+    ctx.set_fonts(fonts);
 }
 
 #[cfg(test)]
@@ -2440,6 +2784,8 @@ mod tests {
             let mut app = RemoteDeskApp::load(ctx.clone());
             // Tests run at once and must not share a list of computers.
             app.computers.store = PeerStore::open(std::path::Path::new(":memory:")).ok();
+            let nothing = std::path::Path::new("");
+            app.history.store = History::open(std::path::Path::new(":memory:"), nothing).ok();
             let (outbound, sent) = tokio::sync::mpsc::unbounded_channel();
             let (_, events) = std::sync::mpsc::channel();
             app.controller_client = Some(AppClient { outbound, events });
@@ -2636,6 +2982,69 @@ mod tests {
         assert!(matches!(events(&mut viewer)[..], [Event::Copy]));
     }
 
+    /// Clicks through the window like a person, finding buttons by their text.
+    #[test]
+    fn a_saved_computer_can_be_renamed_where_it_is_shown() {
+        fn shown(shape: &egui::Shape, text: &str) -> Option<Pos2> {
+            match shape {
+                egui::Shape::Text(shape) if shape.galley.text() == text => {
+                    Some(shape.visual_bounding_rect().center())
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(|s| shown(s, text)),
+                _ => None,
+            }
+        }
+        for page in [Page::Control, Page::Computers] {
+            let mut viewer = Viewer::new();
+            viewer.app.stop_controller();
+            viewer.app.login.guest = true;
+            viewer.app.page = page;
+            let id = "ABCD1234EF56";
+            let network = viewer.app.network_scope();
+            let store = viewer.app.computers.store.as_ref().unwrap();
+            store.save_computer(&network, id, "ASUS-A32").unwrap();
+
+            let (app, ctx, mut time) = (&mut viewer.app, &viewer.ctx, viewer.time);
+            let mut draw = |events: Vec<Event>| {
+                time += 1.0 / 30.0;
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 900.0))),
+                    time: Some(time),
+                    focused: true,
+                    events,
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| app.draw(ui));
+                output.textures_delta.clear();
+                output.shapes
+            };
+            let click = |draw: &mut dyn FnMut(Vec<Event>) -> Vec<_>, text: &str| {
+                draw(vec![]);
+                let shapes: Vec<egui::epaint::ClippedShape> = draw(vec![]);
+                let pos = shapes.iter().rev().find_map(|s| shown(&s.shape, text));
+                let pos = pos.unwrap_or_else(|| panic!("{text} is not shown"));
+                draw(vec![Event::PointerMoved(pos)]);
+                for pressed in [true, false] {
+                    draw(vec![Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    }]);
+                }
+            };
+            click(&mut draw, "更多");
+            click(&mut draw, "編輯名稱");
+            draw(vec![]);
+            draw(vec![Event::Text("家裡桌機".into())]);
+            click(&mut draw, "儲存");
+            assert!(viewer.app.computers.renaming.is_none());
+            assert!(viewer.app.page == page);
+            let store = viewer.app.computers.store.as_ref().unwrap();
+            assert_eq!(store.computers(&network).unwrap()[0].name, "家裡桌機");
+        }
+    }
+
     #[test]
     fn connecting_again_needs_neither_id_nor_password() {
         let mut viewer = Viewer::new();
@@ -2664,11 +3073,7 @@ mod tests {
         assert!(saved(&viewer).has_password);
         assert!(viewer.app.share.connected(&session));
 
-        // Not used when the one-time code was chosen.
-        viewer.app.controller_unattended = false;
-        assert_eq!(viewer.app.saved_password(target), None);
-        viewer.app.controller_unattended = true;
-        let password = viewer.app.saved_password(target);
+        let password = viewer.app.saved_password();
         assert_eq!(password.as_deref(), Some("right one"));
 
         // A password that stopped working is forgotten.
@@ -2719,36 +3124,44 @@ mod tests {
             }
         }
         host.app.config.display_name = "OFFICE-PC".into();
+        viewer.app.config.display_name = "LAPTOP".into();
+        viewer.app.config.device_id = Some("ABCD1234EF56".into());
         host.app.config.set_password(Some("Right One 1")).unwrap();
         host.app.start_host();
         wait([&mut host, &mut viewer], |host, _| {
             host.app.config.device_id.is_some()
         });
         viewer.app.controller_target = host.app.config.device_id.clone().unwrap();
-        viewer.app.controller_unattended = true;
 
         let saved = |viewer: &Viewer| {
             let store = viewer.app.computers.store.as_ref().unwrap();
             store.computers(&viewer.app.network_scope()).unwrap()
         };
 
-        // Asks before anything is sent. A wrong password can be corrected.
+        // With the ID alone, the other side is asked and tells what is possible.
+        let asked = |host: &Viewer, viewer: &Viewer| {
+            host.app.incoming_offer.is_some() && viewer.app.controller_options.is_some()
+        };
         viewer.app.connect();
-        assert_eq!(viewer.app.connecting, Some(false));
-        assert!(viewer.app.controller_client.is_none());
+        wait([&mut host, &mut viewer], asked);
+        assert_eq!(viewer.app.controller_options, Some((true, true)));
+
+        // Typing the password instead withdraws the question. A wrong one can be
+        // corrected.
         viewer.app.controller_secret = "Wrong One 1".into();
         viewer.app.submit_secret();
         wait([&mut host, &mut viewer], |host, viewer| {
             viewer.app.controller_client.is_none() && host.app.host_session.is_none()
         });
-        assert_eq!(viewer.app.connecting, Some(true));
+        assert!(host.app.incoming_offer.is_none());
+        assert!(viewer.app.connecting);
         let status = &viewer.app.controller_status;
         assert!(status.contains("錯誤"), "{status}");
         assert!(saved(&viewer).is_empty());
 
         // The computer is always listed, the password only if asked to.
         for (typed, remember) in [(true, false), (true, true), (false, true)] {
-            if viewer.app.connecting.is_none() {
+            if !viewer.app.connecting {
                 viewer.app.connect();
             }
             if typed {
@@ -2765,7 +3178,7 @@ mod tests {
                         viewer.app.share.connected(session) && host.app.share.connected(session)
                     })
             });
-            assert!(viewer.app.connecting.is_none());
+            assert!(!viewer.app.connecting);
             let computers = saved(&viewer);
             assert_eq!(computers.len(), 1);
             assert_eq!(computers[0].name, "OFFICE-PC");
@@ -2775,7 +3188,72 @@ mod tests {
                 host.app.host_session.is_none()
             });
         }
+
+        // Without a password somebody over there has to agree and tell the code.
+        host.app.config.set_password(None).unwrap();
+        viewer
+            .app
+            .remember(|store, network, id| store.set_password(network, id, None));
+        viewer.app.connect();
+        wait([&mut host, &mut viewer], asked);
+        assert_eq!(viewer.app.controller_options, Some((false, true)));
+        let offer = host.app.incoming_offer.clone().unwrap();
+        host.app.start_host_auth(offer, true);
+        wait([&mut host, &mut viewer], |_, viewer| {
+            viewer.app.controller_ready.is_some() && viewer.app.direct_peer.is_some()
+        });
+        viewer.app.controller_secret = host.app.host_code.clone().unwrap();
+        viewer.app.submit_secret();
+        wait([&mut host, &mut viewer], |_, viewer| {
+            viewer.app.controller_started_at.is_some()
+        });
+        assert!(!saved(&viewer)[0].has_password);
+
+        // What the other computer is made of arrives while connected.
+        let network = viewer.app.network_scope();
+        let target = viewer.app.controller_target.clone();
+        let specs = |viewer: &Viewer| {
+            let store = viewer.app.computers.store.as_ref().unwrap();
+            store.specs(&network, &target).unwrap()
+        };
+        let records = |viewer: &Viewer, incoming| {
+            let store = viewer.app.history.store.as_ref().unwrap();
+            store.list(incoming, 100).unwrap()
+        };
+        wait([&mut host, &mut viewer], |host, viewer| {
+            specs(viewer).is_some() && records(host, true)[0].device_id.is_some()
+        });
+        assert_eq!(
+            specs(&viewer).unwrap().0.system,
+            Specs::of_this_computer().system
+        );
+        assert!(records(&host, true)[0].open && records(&viewer, false)[0].open);
         host.app.stop_host();
+        wait([&mut host, &mut viewer], |_, viewer| {
+            viewer.app.controller_client.is_none()
+        });
+
+        // Both sides remember the same: who, how, and how it went. The question
+        // that was withdrawn for the password does not count.
+        use Outcome::{Connected, Wrong};
+        let how = [false, true, true, true, true].map(Some);
+        let went = [Connected, Connected, Connected, Connected, Wrong];
+        for (records, name, id) in [
+            (records(&host, true), "LAPTOP", "ABCD1234EF56"),
+            (records(&viewer, false), "OFFICE-PC", target.as_str()),
+        ] {
+            assert_eq!(records.len(), 5, "{records:#?}");
+            for (record, (how, went)) in records.iter().zip(how.into_iter().zip(went)) {
+                assert_eq!((record.by_password, record.outcome), (how, went));
+                assert!(!record.open && record.ended.is_some());
+                assert!(record.address.is_some(), "{record:?}");
+                if went == Connected {
+                    assert_eq!((record.name.as_str(), record.control), (name, true));
+                    assert_eq!(record.device_id.as_deref(), Some(id));
+                }
+            }
+        }
+        assert!(records(&host, false).is_empty() && records(&viewer, true).is_empty());
     }
 
     fn hosted(id: &str, started: bool) -> HostSession {
