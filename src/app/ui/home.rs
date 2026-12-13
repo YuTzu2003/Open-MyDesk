@@ -101,7 +101,7 @@ impl RemoteDeskApp {
                 }
             }
         }
-        if !self.starts_at_login {
+        if !AppConfig::is_portable() && !self.starts_at_login {
             let text = "開機後自動執行，不用打開程式也能連到這台電腦";
             if offer_row(ui, text, "啟用", true) {
                 self.change_start_at_login(true);
@@ -131,6 +131,9 @@ impl RemoteDeskApp {
     }
 
     pub(crate) fn change_start_at_login(&mut self, enabled: bool) {
+        if AppConfig::is_portable() {
+            return;
+        }
         self.notice = match session::set_start_at_login(enabled) {
             Ok(()) if enabled => "已啟用，下次登入會自動執行".to_owned(),
             Ok(()) => "已停用開機自動執行".to_owned(),

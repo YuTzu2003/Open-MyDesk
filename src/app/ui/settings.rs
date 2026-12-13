@@ -57,32 +57,34 @@ impl RemoteDeskApp {
                 self.save_config();
             }
         });
-        row(ui, "開機自動執行", |ui| {
-            let mut enabled = self.starts_at_login;
-            if ui
-                .checkbox(
-                    &mut enabled,
-                    if cfg!(windows) {
-                        "登入 Windows 後在背景待命"
-                    } else {
-                        "登入後自動開啟，縮到最小待命"
-                    },
-                )
-                .changed()
-            {
-                self.change_start_at_login(enabled);
-            }
-        });
-        #[cfg(windows)]
-        row(ui, "關閉視窗時", |ui| {
-            let text = "留在背景，讓別人可以繼續連線";
-            if ui
-                .checkbox(&mut self.config.run_in_background, text)
-                .changed()
-            {
-                self.save_config();
-            }
-        });
+        if !AppConfig::is_portable() {
+            row(ui, "開機自動執行", |ui| {
+                let mut enabled = self.starts_at_login;
+                if ui
+                    .checkbox(
+                        &mut enabled,
+                        if cfg!(windows) {
+                            "登入 Windows 後在背景待命"
+                        } else {
+                            "登入後自動開啟，縮到最小待命"
+                        },
+                    )
+                    .changed()
+                {
+                    self.change_start_at_login(enabled);
+                }
+            });
+            #[cfg(windows)]
+            row(ui, "關閉視窗時", |ui| {
+                let text = "留在背景，讓別人可以繼續連線";
+                if ui
+                    .checkbox(&mut self.config.run_in_background, text)
+                    .changed()
+                {
+                    self.save_config();
+                }
+            });
+        }
         if let Ok(dir) = AppConfig::data_dir() {
             row(ui, "資料位置", |ui| {
                 if ui.add(secondary("開啟資料夾", 128.0)).clicked() {

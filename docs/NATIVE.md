@@ -28,6 +28,39 @@ chmod +x open-mydesk
 
 目前測試目標是 X11。如果登入的是 Wayland，請改用 Xorg 桌面工作階段。Linux 系統若缺少圖形函式庫，程式可能無法啟動。
 
+### 樹莓派（ARM64）
+
+支援目標為 64 位元 Raspberry Pi OS 的 X11 桌面。執行 `uname -m` 確認顯示 `aarch64`，並執行 `echo $XDG_SESSION_TYPE` 確認顯示 `x11`。若目前是 Wayland，請在系統設定切換至 X11 並重新登入。無桌面的 Raspberry Pi OS Lite 不能直接作為桌面被控端。
+
+ARM64 套件完成建置並發布後，下載 `Open-MyDesk-Linux-aarch64.tar.gz`，使用以下指令：
+
+```bash
+tar -xzf Open-MyDesk-Linux-aarch64.tar.gz
+chmod +x open-mydesk
+./open-mydesk
+```
+
+也可依下方 Linux 建置步驟在樹莓派上編譯，並執行 `bash scripts/build-linux.sh` 建立壓縮檔。目前尚未在實體樹莓派驗證桌面擷取、鍵鼠操作和效能；32 位元 Raspberry Pi OS 尚未支援。
+
+#### 安裝 DEB 並進行實機測試
+
+ARM64 DEB 建置完成並取得檔案後，將它複製到樹莓派，在檔案所在資料夾執行：
+
+```bash
+sudo apt update
+sudo apt install ./Open-MyDesk_0.1.0_arm64.deb
+open-mydesk
+```
+
+版本號請依實際檔名調整。安裝後也可從應用程式選單開啟 Open-MyDesk。移除時執行 `sudo apt remove open-mydesk`。
+
+1. 先確認 `uname -m` 為 `aarch64`，`echo $XDG_SESSION_TYPE` 為 `x11`。樹莓派需要登入圖形桌面。
+2. 在樹莓派與另一台電腦開啟相同版本，確認樹莓派的遠端存取已啟用。
+3. 在同一網路中，從另一台電腦輸入樹莓派的裝置 ID，在樹莓派接受連線，確認畫面、滑鼠、鍵盤與中斷連線。
+4. 交換控制方向再測一次。若要測跨網路，兩台電腦需設定相同的協調服務網址，並分別使用不同網路。
+
+若無法執行，請在終端機啟動 `open-mydesk` 查看錯誤訊息；若無法發現對方，檢查防火牆是否允許 UDP 21118 和 TCP 21119。
+
 ## 兩台電腦連線
 
 同一區域網路內可以直接搜尋並連線。跨網路使用時，請在兩端的「設定 → 連線」填入相同的協調服務網址。被控端需啟用遠端存取；控制端輸入對方裝置 ID 後，依畫面接受連線或輸入密碼。

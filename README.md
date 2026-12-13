@@ -3,35 +3,20 @@
   <h1>Open-MyDesk</h1>
 </div>
 
-Open-MyDesk 是一個跨平台遠端桌面專案，可透過裝置 ID 在區域網路或跨網路連線，遠端觀看畫面並操作電腦。連線需要被控端同意，或使用預先設定的密碼。
+Open-MyDesk 是一個跨平台遠端桌面專案，可透過裝置ID在區域網路或跨網路連線，遠端觀看畫面並操作電腦；連線需要被控端同意，或使用預先設定的密碼。
 
 ## 下載使用
 
-從 [GitHub Releases](https://github.com/YuTzu2003/Open-MyDesk/releases) 下載適用系統的版本。兩台電腦都開啟程式後，輸入被控端顯示的裝置 ID 即可連線。
+從 [GitHub Releases](https://github.com/YuTzu2003/Open-MyDesk/releases) 下載適用系統的版本，軟體套件實際發佈狀態請以 Releases 頁面為準。
 
-### Windows
+### 支援的執行環境
 
-- 安裝版：下載 `Open-MyDesk-0.1.0.msi`，開啟後依照安裝精靈完成安裝，再從開始功能表開啟程式。
-- 可攜版：下載 `Open-MyDesk-portable.zip` 並解壓縮，開啟資料夾內的 `Open-MyDesk.exe`。請保留整個資料夾及 `portable.txt`。
+1. **Windows x64**：安裝版下載 `Open-MyDesk-0.1.0.msi`，依安裝精靈完成安裝；免安裝版下載 `Open-MyDesk.exe` 後直接開啟。MSI 會設定登入後背景啟動，EXE不會自動加入開機啟動。
+2. **macOS Apple Silicon（M 系列）**：下載 `Open-MyDesk-macOS-arm64.dmg`，開啟後將程式拖到 Applications 資料夾。首次開啟若遭系統阻擋，依「系統設定 → 隱私權與安全性」提示允許；作為被控端須授予螢幕錄製與輔助使用權限。
+3. **Linux x86_64（Ubuntu／Debian）**：下載 `Open-MyDesk_0.1.0_amd64.deb`，在下載資料夾開啟終端機並執行 `sudo apt install ./Open-MyDesk_0.1.0_amd64.deb`，再從應用程式選單開啟 Open-MyDesk。
+4. **樹莓派 ARM64（64 位元 Raspberry Pi OS）**：下載 `Open-MyDesk_0.1.0_arm64.deb`，執行 `sudo apt install ./Open-MyDesk_0.1.0_arm64.deb` 安裝，再執行 `open-mydesk`。需要 X11 桌面；實機測試步驟見[跨平台說明](docs/NATIVE.md)。
 
-### macOS
-
-1. 目前提供 Apple Silicon（M 系列）版本。下載 `Open-MyDesk-macOS-arm64.zip` 並解壓縮。
-2. 將 `Open-MyDesk.app` 移到「應用程式」資料夾，再開啟程式。
-3. 套件尚未經 Apple 公證。若系統阻擋開啟，請到「系統設定 → 隱私權與安全性」查看系統提示並允許開啟。
-4. 作為被控端時，還需在「系統設定 → 隱私權與安全性」授予「螢幕錄製」及「輔助使用」權限，然後重新開啟程式。
-
-### Linux
-
-目前提供 Ubuntu X11 桌面使用的 x86_64 壓縮檔 `Open-MyDesk-Linux-x86_64.tar.gz`，沒有 `.deb` 或 `.rpm` 安裝包。下載後，在終端機切換至下載資料夾並執行：
-
-```bash
-tar -xzf Open-MyDesk-Linux-x86_64.tar.gz
-chmod +x open-mydesk
-./open-mydesk
-```
-
-若目前使用 Wayland，請改用 Xorg 桌面工作階段。Linux 版本所需的圖形函式庫與限制，請參考[跨平台說明](docs/NATIVE.md)。
+Linux 也提供 `.tar.gz` 免安裝版本。需使用 X11／Xorg 桌面；其他限制請參考[跨平台說明](docs/NATIVE.md)。
 
 ### 開始連線
 
@@ -41,7 +26,7 @@ chmod +x open-mydesk
 
 同一個區域網路內可以直接搜尋及連線。跨網路連線時，兩端需設定相同的協調服務網址，設定方式見[部署 Cloudflare 協調服務](#部署-cloudflare-協調服務)。
 
-Windows MSI 安裝後會在登入時背景啟動。macOS 與 Linux 首次開啟一般安裝版本時會設定登入後啟動；可在「設定 → 一般」關閉。Windows 可攜版不會自動設定登入啟動。
+Windows MSI 安裝後會在登入時背景啟動，可在「設定 → 一般」關閉。單一 EXE、macOS 與 Linux 版本不會預設設定登入啟動。
 
 啟用遠端存取時，程式使用 UDP 21118 搜尋區網裝置，並使用 TCP 21119 接受區網連線。程式結束後會釋放連接埠；若設定登入後啟動，下一次登入時會再次使用。
 
@@ -56,7 +41,7 @@ cd Open-MyDesk
 
 ### Windows
 
-建立可攜版：
+建立 Windows 單一執行檔：
 
 ```powershell
 .\scripts\build-windows.ps1
@@ -70,7 +55,7 @@ wix extension add -g WixToolset.UI.wixext
 .\scripts\build-windows.ps1 -Package msi
 ```
 
-加入 `-Package all` 可同時建立可攜版與 MSI。套件輸出在 `dist\`。
+加入 `-Package msi` 建立 MSI 安裝程式；`-Package all` 同時建立 EXE 與 MSI。套件輸出在 `dist\Installers\Windows\`。
 
 ### macOS
 
@@ -80,26 +65,18 @@ wix extension add -g WixToolset.UI.wixext
 xcode-select --install
 bash scripts/build-macos.sh
 ```
-
-`.app` 和 ZIP 會輸出到 `dist/`。套件尚未經 Apple 公證；作為被控端仍需授予螢幕錄製及輔助使用權限。
-
 ### Linux
-
 以下系統套件以 Ubuntu 24.04 為例：
-
 ```bash
 sudo apt update
 sudo apt install build-essential libxkbcommon-dev libxkbcommon-x11-dev libgl1-mesa-dev libwayland-dev cmake nasm fonts-noto-cjk
 ```
 
 編譯並執行：
-
 ```bash
-cargo build --release --locked --bin open-mydesk
-./target/release/open-mydesk
+bash scripts/build-linux.sh
 ```
-
-目前 Linux 測試目標為 X11 桌面。更多限制請參考[跨平台說明](docs/NATIVE.md)。
+腳本會依目前電腦架構建立 `.deb` 和 `.tar.gz`，輸出到 `dist/`；在樹莓派執行會產生 ARM64 套件。Linux 桌面測試目標為 X11。更多限制請參考[跨平台說明](docs/NATIVE.md)。
 
 執行自動測試：
 

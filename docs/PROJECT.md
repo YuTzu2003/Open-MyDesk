@@ -18,8 +18,9 @@
 
 | 檔案 | 用途 |
 | --- | --- |
-| `scripts/build-windows.ps1` | 共用一次編譯，依參數建立 Windows 可攜版、MSI 或兩者 |
+| `scripts/build-windows.ps1` | 建立 Windows 單一 EXE、MSI 或兩者 |
 | `scripts/build-macos.sh` | 在 macOS 建立及簽署 app 和 ZIP |
+| `scripts/build-linux.sh` | 在 64 位元 Linux 建置 x86_64 或 ARM64 壓縮檔 |
 | `scripts/deploy-signaling.ps1` | 登入 Cloudflare 並部署協調服務 |
 | `scripts/start-p2p-signaling.ps1` | 啟動自行架設的 Windows 協調服務 |
 | `scripts/Caddyfile.example` | 自架服務使用 HTTPS 反向代理的範例 |

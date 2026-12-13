@@ -662,7 +662,8 @@ impl RemoteDeskApp {
             self.page = Page::Control;
             return;
         }
-        let goes_on = self.config.run_in_background
+        let goes_on = !AppConfig::is_portable()
+            && self.config.run_in_background
             && self.host_client.is_some()
             && self.tray.is_some()
             && !self.quitting;
@@ -850,21 +851,6 @@ fn main() -> eframe::Result {
             configure_fonts(&cc.egui_ctx);
             let mut app = RemoteDeskApp::load(cc.egui_ctx.clone());
             app.share.use_system_clipboard();
-            // Portable copies and developer builds do not install a login item.
-            if !cfg!(debug_assertions)
-                && !AppConfig::is_portable()
-                && !app.config.login_start_initialized
-            {
-                match session::set_start_at_login(true) {
-                    Ok(()) => {
-                        app.config.login_start_initialized = true;
-                        app.save_config();
-                    }
-                    Err(error) => {
-                        app.notice = format!("無法設定登入後自動執行：{error:#}");
-                    }
-                }
-            }
             app.starts_at_login = session::starts_at_login();
             let (asked, ctx) = (app.asked.clone(), cc.egui_ctx.clone());
             #[cfg(windows)]
