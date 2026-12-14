@@ -167,12 +167,10 @@ pub fn take_over() -> Result<()> {
 /// `ask_permission` helps.
 #[cfg(target_os = "linux")]
 pub fn obstacle() -> Option<(&'static str, bool)> {
-    let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some()
-        || std::env::var("XDG_SESSION_TYPE").is_ok_and(|kind| kind == "wayland");
-    wayland.then_some((
-        "目前是 Wayland 桌面，別人看不到這台的畫面。請登出後改選 Xorg（X11）桌面再登入",
-        false,
-    ))
+    // Wayland is supported via grim (screen) and ydotool/wtype (input). If the
+    // helper tools are missing the host still runs; it just cannot stream or
+    // control. The capture layer reports a clearer error in that case.
+    None
 }
 
 #[cfg(target_os = "linux")]

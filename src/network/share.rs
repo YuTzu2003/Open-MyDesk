@@ -256,6 +256,26 @@ impl Share {
             .is_some_and(|send| send(message))
     }
 
+    /// Sends a file-drop status update to the connected peer. The kind-26 byte
+    /// prefix marks it as a status payload; the body is a small JSON object the
+    /// mobile client parses to know when a transfer finished or failed.
+    pub fn file_drop_status(
+        &self,
+        session: &str,
+        status: &str,
+        count: usize,
+        error: Option<&str>,
+    ) -> bool {
+        let mut message = vec![26];
+        let Ok(body) = serde_json::to_vec(
+            &serde_json::json!({"status": status, "count": count, "error": error}),
+        ) else {
+            return false;
+        };
+        message.extend(body);
+        self.send(session, &message)
+    }
+
     /// A message of the other side. Ignored unless `connect` was called.
     pub fn receive(self: &Arc<Self>, session: &str, message: &[u8]) {
         if self.connected(session) {
@@ -289,7 +309,13 @@ impl Share {
                     entries: Arc::new(entries),
                 };
                 if acceptable {
-                    lock(&self.system).as_ref()?.set_files(files);
+                    // Route to a file-drop receiver first; fall back to the
+                    // system clipboard only if no receiver claims the session.
+                    // This keeps headless Windows file-drop sessions working
+                    // even when the clipboard backend is unavailable.
+                    if let Err(files) = crate::system::route_received_files(files) {
+                        lock(&self.system).as_ref()?.set_files(files);
+                    }
                 }
             }
             REQUEST => {

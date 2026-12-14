@@ -120,8 +120,16 @@ impl OpenMyDeskApp {
                         history.begin(&session_id, true, &controller_name, None, address)
                     });
                     self.prune_auth_failures();
-                    let file_drop = if file_drop {
-                        if self.file_drop.code.is_some() && !self.file_drop.used {
+                    // If the "Receive files" window is open with a pending P2P
+                    // one-time code, any incoming offer is treated as a file
+                    // drop regardless of the controller-declared flag. SPAKE2
+                    // still validates with that code, so only the holder of the
+                    // QR can connect; the flag just steers what the host does
+                    // after. This keeps mobile clients working when they omit
+                    // the flag (treating file transfer as a full remote).
+                    let pending_drop = self.file_drop.code.is_some() && !self.file_drop.used;
+                    let file_drop = if file_drop || pending_drop {
+                        if pending_drop {
                             true
                         } else {
                             let reason = self.t(
@@ -282,11 +290,12 @@ impl OpenMyDeskApp {
                                     .unwrap_or_else(|_| {
                                         std::env::temp_dir().join("Open-MyDesk")
                                     });
-                                start_file_drop_saver(files, dir, progress);
+                                start_file_drop_saver(files, dir, progress, self.share.clone());
                                 if let Some(client) = &self.host_client {
                                     let id = &session.session_id;
                                     let send = share_sender(&self.crypto, &client.outbound, id);
                                     self.share.connect(id, send, false);
+                                    self.share.file_drop_status(id, "ready", 0, None);
                                 }
                             }
                             if let Some(client) = &self.host_client {
@@ -404,10 +413,19 @@ impl OpenMyDeskApp {
             self.reject_offer(&offer.session_id, reason);
             return;
         }
-        if allow_control && !lock(&self.host_media.input).available() {
-            self.notice = "無法初始化滑鼠與鍵盤控制，請重新啟動程式".into();
-            self.reject_offer(&offer.session_id, "被控端無法初始化滑鼠與鍵盤控制");
-            return;
+        if allow_control {
+            // On macOS, enigo needs Accessibility permission. The host often
+            // boots before the user grants it, so retry once per offer.
+            let ready = {
+                let mut input = lock(&self.host_media.input);
+                input.ensure_ready();
+                input.available()
+            };
+            if !ready {
+                self.notice = "無法初始化滑鼠與鍵盤控制，請到「系統設定 → 隱私權與安全性 → 輔助使用」啟用 Open-MyDesk 後再試一次".into();
+                self.reject_offer(&offer.session_id, "被控端無法初始化滑鼠與鍵盤控制");
+                return;
+            }
         }
         let (secret, secret_kind) = if offer.file_drop {
             let secret = self.file_drop.code.take().expect("checked above");
@@ -790,12 +808,14 @@ fn start_file_drop_saver(
     files: std::sync::mpsc::Receiver<remotedesk::share::RemoteFiles>,
     dir: std::path::PathBuf,
     progress: Arc<Mutex<FileDropProgress>>,
+    share: Arc<remotedesk::share::Share>,
 ) {
     let worker_progress = progress.clone();
     let result = thread::Builder::new()
         .name("open-mydesk-file-drop".to_owned())
         .spawn(move || {
             for files in files {
+                let session_id = files.session.clone();
                 let total: u64 = files
                     .entries
                     .iter()
@@ -812,12 +832,19 @@ fn start_file_drop_saver(
                         progress.received_files += written.len();
                         progress.received_bytes += total;
                         progress.last_error = None;
+                        share.file_drop_status(&session_id, "completed", written.len(), None);
                     }
                     Err(error) => {
                         progress.last_error = Some(format!(
                             "{}: {error}",
                             remotedesk::i18n::tr("檔案儲存失敗", "FileDrop save failed")
                         ));
+                        share.file_drop_status(
+                            &session_id,
+                            "failed",
+                            0,
+                            Some(&error.to_string()),
+                        );
                     }
                 }
             }

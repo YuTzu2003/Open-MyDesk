@@ -53,10 +53,9 @@ pub(crate) fn route_received_files(files: RemoteFiles) -> Result<(), RemoteFiles
             .cloned()
     });
     match sender {
-        Some(sender) => {
-            let _ = sender.send(files);
-            Ok(())
-        }
+        // Propagate send failure as `Err(files)` so the caller can fall back to
+        // the system clipboard when the file-drop receiver has already dropped.
+        Some(sender) => sender.send(files).map_err(|error| error.0),
         None => Err(files),
     }
 }
