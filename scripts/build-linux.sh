@@ -14,6 +14,7 @@ esac
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}"
 cargo build --release --locked --bin open-mydesk
 mkdir -p dist
+install -m 755 scripts/install-linux.sh dist/install-linux.sh
 tar -C "$CARGO_TARGET_DIR/release" -czf "dist/Open-MyDesk-Linux-${arch}.tar.gz" open-mydesk
 echo "Created dist/Open-MyDesk-Linux-${arch}.tar.gz"
 
@@ -51,3 +52,10 @@ Description: Open-MyDesk remote desktop
  Connect to another computer using its device ID.
 EOF
 dpkg-deb --build --root-owner-group "$stage" "dist/Open-MyDesk_${version}_${deb_arch}.deb"
+if [[ "$deb_arch" == arm64 ]]; then
+    bundle="$(mktemp -d)"
+    cp "dist/Open-MyDesk_${version}_${deb_arch}.deb" "$bundle/"
+    cp scripts/install-linux.sh "$bundle/"
+    tar -C "$bundle" -czf "dist/Open-MyDesk-RaspberryPi-installer.tar.gz" .
+    rm -rf "$bundle"
+fi

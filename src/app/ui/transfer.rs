@@ -28,6 +28,7 @@ impl OpenMyDeskApp {
         // Open the endpoint the first time the window shows.
         let en = self.en();
         if self.receiver.is_none() {
+            self.file_drop.progress = std::sync::Arc::new(std::sync::Mutex::new(super::super::FileDropProgress::default()));
             let dir = remotedesk::config::AppConfig::download_dir()
                 .unwrap_or_else(|_| std::env::temp_dir().join("Open-MyDesk"));
             match remotedesk::receive::Receiver::start(
@@ -180,7 +181,7 @@ impl OpenMyDeskApp {
                 ui.set_width(ui.available_width());
                 ui.add_space(8.0);
                 if !transfer_started {
-                ui.vertical_centered(|ui| {
+                ui.vertical(|ui| {
                     ui.label(RichText::new(tr(en, "傳送步驟", "How to send"))
                         .size(14.0).strong().color(TEXT));
                     for step in [
@@ -407,7 +408,16 @@ impl OpenMyDeskApp {
             });
 
         if close {
+            if let Some(id) = self.file_drop.session_id.clone() {
+                self.send_host_control(ClientMessage::CloseSession {
+                    session_id: id.clone(),
+                    reason: "檔案接收視窗已關閉".to_owned(),
+                });
+                self.finish_host_session(&id, "檔案接收視窗已關閉");
+            }
             self.receiving = false;
+            self.receiver.take();
+            self.file_drop.progress = std::sync::Arc::new(std::sync::Mutex::new(super::super::FileDropProgress::default()));
         }
         if close {
             if let Some(offer) = self

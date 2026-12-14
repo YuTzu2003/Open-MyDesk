@@ -182,6 +182,24 @@ impl OpenMyDeskApp {
                 {
                     self.page = Page::Settings;
                 }
+                ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+                    ui.add(egui::Hyperlink::from_label_and_url(
+                        RichText::new("github.com/YuTzu2003/Open-MyDesk").size(11.0).color(MUTED),
+                        "https://github.com/YuTzu2003/Open-MyDesk",
+                    ));
+                    ui.horizontal(|ui| {
+                        let (rect, _) = ui.allocate_exact_size(vec2(16.0, 16.0), Sense::hover());
+                        let p = ui.painter();
+                        let c = rect.center();
+                        p.circle_filled(c, 7.0, ACCENT);
+                        p.add(egui::Shape::convex_polygon(
+                            vec![c + vec2(-6.0, -3.0), c + vec2(-6.0, -8.0), c + vec2(-1.0, -5.0), c + vec2(4.0, -8.0), c + vec2(6.0, -3.0)],
+                            ACCENT,
+                            Stroke::NONE,
+                        ));
+                        ui.label(RichText::new("GitHub · YuTzu2003").size(12.0).strong().color(ACCENT_TEXT));
+                    });
+                });
             });
     }
 

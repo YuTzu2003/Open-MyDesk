@@ -111,8 +111,11 @@ mod backend;
 #[cfg(target_os = "macos")]
 #[path = "macos.rs"]
 mod backend;
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(target_os = "linux")]
 #[path = "unix.rs"]
+mod backend;
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+#[path = "unsupported.rs"]
 mod backend;
 pub mod recorder;
 pub use backend::{Decoder, ScreenEncoder};

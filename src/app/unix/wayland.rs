@@ -1,4 +1,8 @@
-use std::{io::Write, process::{Command, Stdio}};
+use std::{
+    io::Write,
+    process::{Command, Stdio},
+    sync::mpsc::{self, SyncSender},
+};
 
 use anyhow::{Context, Result, bail};
 use image::RgbaImage;
@@ -15,7 +19,7 @@ pub fn is_wayland() -> bool {
 /// OS's labwc session and most wlroots-based compositors.
 pub fn capture() -> Result<RgbaImage> {
     let mut child = Command::new("grim")
-        .args(["-t", "png", "-"])
+        .args(["-c", "-t", "png", "-l", "0", "-"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -39,63 +43,123 @@ pub fn capture() -> Result<RgbaImage> {
 /// `wtype` (text). Returns `None` when neither helper is usable so the host
 /// still runs view-only without panicking.
 pub struct WaylandInput {
-    has_ydotool: bool,
-    has_wtype: bool,
+    commands: SyncSender<InputCommand>,
+}
+
+enum InputCommand {
+    Move(i32, i32),
+    Button(u32, bool),
+    Scroll(i32, bool),
+    Key(u32, bool),
+    Text(String),
 }
 
 impl WaylandInput {
     pub fn try_new() -> Option<Self> {
-        let has_ydotool = tool_exists("ydotool");
+        let has_ydotool = Command::new("ydotool")
+            .arg("debug")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success());
         let has_wtype = tool_exists("wtype");
-        (has_ydotool || has_wtype).then_some(Self { has_ydotool, has_wtype })
+        if !has_ydotool {
+            return None;
+        }
+        let (commands, receiver) = mpsc::sync_channel(32);
+        std::thread::Builder::new()
+            .name("open-mydesk-wayland-input".into())
+            .spawn(move || {
+                let mut pending = None;
+                loop {
+                    let mut command = match pending.take().or_else(|| receiver.recv().ok()) {
+                        Some(command) => command,
+                        None => break,
+                    };
+                    if matches!(command, InputCommand::Move(..)) {
+                        while let Ok(next) = receiver.try_recv() {
+                            if matches!(next, InputCommand::Move(..)) {
+                                command = next;
+                            } else {
+                                pending = Some(next);
+                                break;
+                            }
+                        }
+                    }
+                    run_input(command, has_wtype);
+                }
+            })
+            .ok()?;
+        Some(Self { commands })
     }
 
     pub fn move_mouse(&self, x: i32, y: i32) {
-        if self.has_ydotool {
-            let _ = Command::new("ydotool")
-                .args(["mousemove", "--absolute", "-x", &x.to_string(), "-y", &y.to_string()])
-                .status();
-        }
+        let _ = self.commands.try_send(InputCommand::Move(x, y));
     }
 
     /// `button`: 1 left, 2 right, 3 middle. `pressed`: true=down, false=up.
     pub fn button(&self, button: u32, pressed: bool) {
-        if !self.has_ydotool {
-            return;
-        }
-        // ydotool click code: 0x40 (down) | 0x80 (up) | button-1 (0..2)
-        let base = (button.saturating_sub(1)) & 0x03;
-        let code = if pressed { 0x40 | base } else { 0x80 | base };
-        let _ = Command::new("ydotool")
-            .args(["click", &format!("0x{code:02X}")])
-            .status();
+        let _ = self.commands.send(InputCommand::Button(button, pressed));
     }
 
     pub fn scroll(&self, amount: i32, horizontal: bool) {
-        if !self.has_ydotool || amount == 0 {
-            return;
+        if amount != 0 {
+            let _ = self.commands.send(InputCommand::Scroll(amount, horizontal));
         }
-        let axis = if horizontal { "hscroll" } else { "wheel" };
-        let _ = Command::new("ydotool")
-            .args([axis, &amount.to_string()])
-            .status();
     }
 
     /// `keycode` is a Linux evdev code (e.g. KEY_A = 30). `pressed`: down/up.
     pub fn key(&self, keycode: u32, pressed: bool) {
-        if !self.has_ydotool {
-            return;
-        }
-        let suffix = if pressed { 1 } else { 0 };
-        let _ = Command::new("ydotool")
-            .args(["key", &format!("{keycode}:{suffix}")])
-            .status();
+        let _ = self.commands.send(InputCommand::Key(keycode, pressed));
     }
 
     pub fn text(&self, value: &str) {
-        if self.has_wtype {
-            let _ = Command::new("wtype").arg(value).status();
-        } else if self.has_ydotool {
+        let _ = self.commands.send(InputCommand::Text(value.to_owned()));
+    }
+}
+
+fn run_input(command: InputCommand, has_wtype: bool) {
+    let status = match command {
+        InputCommand::Move(x, y) => Command::new("ydotool")
+            .args([
+                "mousemove",
+                "--absolute",
+                "-x",
+                &x.to_string(),
+                "-y",
+                &y.to_string(),
+            ])
+            .status(),
+        InputCommand::Button(button, pressed) => {
+            let base = button.saturating_sub(1) & 3;
+            let code = if pressed { 0x40 | base } else { 0x80 | base };
+            Command::new("ydotool")
+                .args(["click", "--next-delay", "0", &format!("0x{code:02X}")])
+                .status()
+        }
+        InputCommand::Scroll(amount, horizontal) => {
+            let (x, y) = if horizontal { (amount, 0) } else { (0, amount) };
+            Command::new("ydotool")
+                .args([
+                    "mousemove",
+                    "--wheel",
+                    "-x",
+                    &x.to_string(),
+                    "-y",
+                    &y.to_string(),
+                ])
+                .status()
+        }
+        InputCommand::Key(keycode, pressed) => Command::new("ydotool")
+            .args([
+                "key",
+                "--key-delay",
+                "0",
+                &format!("{keycode}:{}", u8::from(pressed)),
+            ])
+            .status(),
+        InputCommand::Text(value) if has_wtype => Command::new("wtype").arg(value).status(),
+        InputCommand::Text(value) => {
             if let Ok(mut child) = Command::new("ydotool")
                 .args(["type", "--file", "-"])
                 .stdin(Stdio::piped())
@@ -104,9 +168,16 @@ impl WaylandInput {
             {
                 let _ = stdin.write_all(value.as_bytes());
                 drop(stdin);
-                let _ = child.wait();
+                child.wait()
+            } else {
+                return;
             }
         }
+    };
+    match status {
+        Ok(status) if status.success() => {}
+        Ok(status) => tracing::warn!(?status, "Wayland input command failed"),
+        Err(error) => tracing::warn!(%error, "Wayland input command failed to start"),
     }
 }
 

@@ -333,7 +333,7 @@ impl HostMedia {
         let mut checked = Instant::now();
         let mut sequence = 0u32;
         let mut reported = false;
-        let mut jpeg = JpegStream::new(self.jpeg_quality);
+        let mut jpeg = JpegStream::new(self.jpeg_quality.max(75));
         while !self.shutdown.load(Ordering::Relaxed) {
             if self.capture_turn.load(Ordering::Relaxed) != turn {
                 return;
@@ -345,7 +345,7 @@ impl HostMedia {
                 encoder = None;
                 retry_at = Instant::now();
                 reported = false;
-                jpeg = JpegStream::new(self.jpeg_quality);
+                jpeg = JpegStream::new(self.jpeg_quality.max(75));
                 *lock(&self.jpeg_acknowledged) = None;
                 *lock(&self.flow) = Flow::new();
             }
@@ -369,7 +369,7 @@ impl HostMedia {
                 }
             }
             let plain = lock(&self.plain).as_ref() == Some(session);
-            let wants_video = cfg!(any(windows, target_os = "macos"))
+            let wants_video = cfg!(any(windows, target_os = "macos", target_os = "linux"))
                 && !plain
                 && lock(&self.video).as_deref() == Some(session);
             if !wants_video {
@@ -759,7 +759,8 @@ impl HostInput {
         #[cfg(target_os = "linux")]
         {
             if wayland::is_wayland() {
-                return; // Wayland path uses WaylandInput, not enigo.
+                self.wayland = wayland::WaylandInput::try_new();
+                return;
             }
             self.enigo = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 Enigo::new(&Settings::default()).ok()
@@ -802,9 +803,9 @@ impl HostInput {
         }
         #[cfg(target_os = "linux")]
         if let Some(wl) = &self.wayland {
-            // X11 keysyms don't map 1:1 to evdev; use the raw code as the
-            // Linux keycode when it falls in the evdev range.
-            wl.key(u32::from(key), matches!(direction, Direction::Press));
+            if let Some(code) = keycodes::evdev(key) {
+                wl.key(u32::from(code), matches!(direction, Direction::Press));
+            }
         }
     }
 

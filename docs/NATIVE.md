@@ -44,6 +44,8 @@ chmod +x open-mydesk
 
 #### 安裝 DEB 並進行實機測試
 
+可將發行包中的 `install-linux.sh` 與 DEB 複製到樹莓派同一個目錄，再以桌面使用者執行 `bash install-linux.sh ./Open-MyDesk_版本_arm64.deb`（檔名換成實際版本）。腳本會安裝 Wayland 工具；Debian 13 會視需要加入 backports，並將使用者加入 `input` 群組。此群組授予輸入裝置存取權，完成後需登出再登入。Wayland 桌面相容性及遠端輸入仍需實機確認。
+
 ARM64 DEB 建置完成並取得檔案後，將它複製到樹莓派，在檔案所在資料夾執行：
 
 ```bash
@@ -54,7 +56,7 @@ open-mydesk
 
 版本號請依實際檔名調整。安裝後也可從應用程式選單開啟 Open-MyDesk。移除時執行 `sudo apt remove open-mydesk`。
 
-1. 先確認 `uname -m` 為 `aarch64`，`echo $XDG_SESSION_TYPE` 為 `x11`。樹莓派需要登入圖形桌面。
+1. 先確認 `uname -m` 為 `aarch64`。樹莓派需要登入圖形桌面；Wayland 需符合上述工具與桌面環境需求。
 2. 在樹莓派與另一台電腦開啟相同版本，確認樹莓派的遠端存取已啟用。
 3. 在同一網路中，從另一台電腦輸入樹莓派的裝置 ID，在樹莓派接受連線，確認畫面、滑鼠、鍵盤與中斷連線。
 4. 交換控制方向再測一次。若要測跨網路，兩台電腦需設定相同的協調服務網址，並分別使用不同網路。
@@ -65,7 +67,7 @@ open-mydesk
 
 同一區域網路內可以直接搜尋並連線。跨網路使用時，請在兩端的「設定 → 連線」填入相同的協調服務網址。被控端需啟用遠端存取；控制端輸入對方裝置 ID 後，依畫面接受連線或輸入密碼。
 
-macOS 和 Linux 使用 JPEG 傳送桌面畫面，支援基本鍵盤與滑鼠操作。Windows 專用的剪貼簿同步、系統匣及 RDP 接手機制，在 macOS 和 Linux 不提供。
+macOS 和 Linux 可使用 H.264 傳送桌面畫面；不支援影片編解碼時會退回 JPEG。Linux 使用 OpenH264 軟體編解碼，Wayland 畫面擷取仍依賴相容的 `grim` 環境。支援基本鍵盤與滑鼠操作。Windows 專用的剪貼簿同步、系統匣及 RDP 接手機制，在 macOS 和 Linux 不提供。
 
 ## 從原始碼建置
 

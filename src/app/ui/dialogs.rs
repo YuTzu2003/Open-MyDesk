@@ -260,7 +260,11 @@ impl OpenMyDeskApp {
                     });
                 }
                 if password_field {
-                    let secret = ui.add(
+                    let secret = Frame::new()
+                        .stroke(Stroke::new(1.0, ACCENT))
+                        .corner_radius(6.0)
+                        .inner_margin(1.0)
+                        .show(ui, |ui| ui.add(
                         input(
                             &mut self.controller_secret,
                             if code_field {
@@ -271,7 +275,7 @@ impl OpenMyDeskApp {
                         )
                         .password(true)
                         .desired_width(ui.available_width()),
-                    );
+                    )).inner;
                     submit = secret.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     if !submit && ui.memory(|m| m.focused().is_none()) {
                         secret.request_focus();

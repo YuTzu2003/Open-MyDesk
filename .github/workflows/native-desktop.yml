@@ -19,6 +19,8 @@ jobs:
       - run: cargo +stable test --locked --lib id_lookup_approval_presence_and_direct_encrypted_session_work_together
       - run: cargo +stable test --locked --bin open-mydesk jpeg_portable_frame_round_trip
       - if: runner.os == 'Linux'
+        run: cargo +stable test --locked --lib software_h264_round_trip_preserves_frame_size
+      - if: runner.os == 'Linux'
         run: OPEN_MYDESK_TEST_POINTER=1 xvfb-run -a cargo +stable test --locked --bin open-mydesk jpeg_desktop_smoke -- --ignored
       - if: runner.os == 'Linux'
         run: bash scripts/build-linux.sh
@@ -35,6 +37,8 @@ jobs:
             dist/Open-MyDesk-macOS-*.zip
             dist/Open-MyDesk-macOS-*.dmg
             dist/Open-MyDesk-Linux-*.tar.gz
+            dist/Open-MyDesk-RaspberryPi-installer.tar.gz
             dist/Open-MyDesk_*.deb
+            dist/install-linux.sh
             dist/Installers/Windows/Open-MyDesk.exe
             dist/Installers/Windows/*.msi

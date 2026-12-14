@@ -409,7 +409,10 @@ impl OpenMyDeskApp {
                 input.available()
             };
             if !ready {
-                self.notice = "無法初始化滑鼠與鍵盤控制，請到「系統設定 → 隱私權與安全性 → 輔助使用」啟用 Open-MyDesk 後再試一次".into();
+                #[cfg(target_os = "linux")]
+                { self.notice = "無法初始化滑鼠與鍵盤控制。Wayland 請確認 ydotool 使用者服務已啟動，並在設定 input 群組後重新登入。".into(); }
+                #[cfg(not(target_os = "linux"))]
+                { self.notice = "無法初始化滑鼠與鍵盤控制，請到「系統設定 → 隱私權與安全性 → 輔助使用」啟用 Open-MyDesk 後再試一次".into(); }
                 self.reject_offer(&offer.session_id, "被控端無法初始化滑鼠與鍵盤控制");
                 return;
             }

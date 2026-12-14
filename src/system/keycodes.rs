@@ -121,6 +121,10 @@ pub fn x11(virtual_key: u16) -> Option<u16> {
     find(virtual_key).map(|(_, code, _)| code + 8)
 }
 
+pub fn evdev(virtual_key: u16) -> Option<u16> {
+    find(virtual_key).map(|(_, code, _)| *code)
+}
+
 pub fn macos(virtual_key: u16) -> Option<u16> {
     find(virtual_key)?.2
 }
