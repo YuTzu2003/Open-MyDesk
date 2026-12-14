@@ -48,7 +48,7 @@ ARM64 DEB 建置完成並取得檔案後，將它複製到樹莓派，在檔案�
 
 ```bash
 sudo apt update
-sudo apt install ./Open-MyDesk_1.0.0_arm64.deb
+sudo apt install ./Open-MyDesk_2.0.0_arm64.deb
 open-mydesk
 ```
 

@@ -17,7 +17,7 @@
   <Package
       Name="Open-MyDesk"
       Manufacturer="Open-MyDesk"
-      Version="1.0.0"
+      Version="2.0.0"
       UpgradeCode="7C1D5E8A-2B3F-4A6D-9E1C-5F7A8B9C0D1E"
       Scope="perMachine">
 
