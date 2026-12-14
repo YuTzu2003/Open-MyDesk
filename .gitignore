@@ -59,3 +59,10 @@ credentials.json
 .DS_Store
 Thumbs.db
 Desktop.ini
+
+# iOS build artefacts (rebuild with ios/build-mobile-core.sh)
+ios/OpenMyDeskCore.xcframework/
+ios/**/xcuserdata/
+ios/**/xcshareddata/WorkspaceSettings.xcsettings
+feature-system-test-working/
+.claude
