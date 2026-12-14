@@ -1,4 +1,4 @@
-//! Desktop interface: light neutral surfaces with lime brand accents,
+//! Desktop interface: light neutral surfaces with dark blue accents,
 //! and an evenly divided grid of saved computers.
 mod dialogs;
 mod history;
@@ -44,9 +44,9 @@ impl OpenMyDeskApp {
 }
 
 const BACKGROUND: Color32 = Color32::from_rgb(255, 255, 255);
-const BAR: Color32 = Color32::from_rgb(248, 249, 246);
+const BAR: Color32 = Color32::from_rgb(248, 249, 251);
 /// Behind the cards, a little darker than them.
-const PAGE: Color32 = Color32::from_rgb(250, 251, 248);
+const PAGE: Color32 = Color32::from_rgb(250, 251, 253);
 const SHADOW: egui::Shadow = egui::Shadow {
     offset: [0, 3],
     blur: 14,
@@ -54,11 +54,11 @@ const SHADOW: egui::Shadow = egui::Shadow {
     color: Color32::from_black_alpha(34),
 };
 const SURFACE: Color32 = Color32::from_rgb(255, 255, 255);
-const RAISED: Color32 = Color32::from_rgb(246, 247, 243);
-const HOVER: Color32 = Color32::from_rgb(241, 248, 224);
-const BORDER: Color32 = Color32::from_rgb(201, 207, 190);
-const ACCENT: Color32 = Color32::from_rgb(177, 232, 22);
-const ACCENT_TEXT: Color32 = Color32::from_rgb(24, 29, 25);
+const RAISED: Color32 = Color32::from_rgb(246, 247, 249);
+const HOVER: Color32 = Color32::from_black_alpha(16);
+const BORDER: Color32 = Color32::from_rgb(205, 211, 220);
+const ACCENT: Color32 = Color32::from_rgb(25, 42, 67);
+const ACCENT_TEXT: Color32 = Color32::from_rgb(25, 42, 67);
 const TEXT: Color32 = Color32::from_rgb(18, 20, 19);
 const MUTED: Color32 = Color32::from_rgb(46, 49, 46);
 const ONLINE: Color32 = Color32::from_rgb(52, 199, 137);
@@ -166,7 +166,7 @@ impl OpenMyDeskApp {
                     }
                 }
                 if ui
-                    .add_sized([ui.available_width(), 40.0], primary(if en { "Receive files by QR" } else { "掃碼接收檔案" }, 0.0))
+                    .add_sized([ui.available_width(), 40.0], egui::Button::selectable(self.receiving, if en { "Transfer files" } else { "傳輸檔案" }))
                     .on_hover_text(if en { "Scan the QR code to send files to this computer" } else { "用手機掃 QR Code，把檔案傳到這台電腦" })
                     .clicked()
                 {
@@ -332,12 +332,12 @@ pub fn configure_theme(ctx: &egui::Context) {
     visuals.faint_bg_color = SURFACE;
     visuals.hyperlink_color = ACCENT_TEXT;
     visuals.selection.bg_fill = ACCENT;
-    visuals.selection.stroke = Stroke::new(1.0, TEXT);
+    visuals.selection.stroke = Stroke::new(1.0, Color32::WHITE);
     for (widget, fill, border) in [
         (&mut visuals.widgets.noninteractive, SURFACE, BORDER),
         (&mut visuals.widgets.inactive, RAISED, BORDER),
         (&mut visuals.widgets.hovered, HOVER, ACCENT),
-        (&mut visuals.widgets.active, ACCENT, ACCENT_TEXT),
+        (&mut visuals.widgets.active, RAISED, ACCENT_TEXT),
         (&mut visuals.widgets.open, HOVER, BORDER),
     ] {
         widget.bg_fill = fill;

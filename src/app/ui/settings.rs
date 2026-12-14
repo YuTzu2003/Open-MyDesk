@@ -413,7 +413,7 @@ pub(crate) fn bullets(ui: &mut Ui, items: &[&str]) {
             ui.painter().circle_filled(
                 pos2(mark.left() + 5.0, mark.center().y),
                 2.5,
-                Color32::from_rgb(120, 160, 20),
+                ACCENT,
             );
             ui.add(egui::Label::new(RichText::new(*item).size(14.0).color(MUTED)).wrap());
         });

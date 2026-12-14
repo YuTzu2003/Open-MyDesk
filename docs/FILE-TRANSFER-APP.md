@@ -1,4 +1,4 @@
-﻿# 檔案傳輸 App 對接規格（電腦端）
+# 檔案傳輸 App 對接規格（電腦端）
 
 此規格描述目前電腦端實作。傳送端 App 尚需實作；這是獨立的檔案傳輸功能，不啟動畫面擷取或遠端控制。接收者在電腦開啟「掃碼接收檔案」，傳送者掃描 QR，另行輸入電腦畫面顯示的六位英數驗證碼，再選檔傳送。QR 不包含驗證碼。不要記錄或公開 QR 內容，因為其中的 token 和伺服器網址屬於敏感資料。
 
@@ -19,7 +19,9 @@ X-OpenMyDesk-Code: <使用者輸入的驗證碼>
 
 ## 跨網路
 
-選擇跨網路時，QR 包含 `v`、`name`、`lan.host`、`lan.port`、`lan.token`、`lan.fp`、`p2p.signal`、`p2p.id`，不含驗證碼。App 可先用上述 LAN 流程，無法連線時再使用 P2P。使用 QR 的 `p2p.signal` 作為 websocket 位址，`p2p.id` 為目標裝置 ID；連線的 `file_drop` 必須設為 `true`，不能沿用遠端控制連線。接收者接受請求後，使用手動輸入的驗證碼作為既有 SPAKE2 驗證密語，並沿用專案 P2P 和檔案分享協定。P2P 驗證碼在開始驗證時即消耗，失敗或結束後須切換區網再切回跨網路，以產生新的 QR 和驗證碼。詳細訊息格式請參考 `src/network/protocol.rs`、`src/network/client.rs`、`src/network/share.rs`。
+選擇跨網路時，QR 包含 `v`、`name`、`lan.host`、`lan.port`、`lan.token`、`lan.fp`、`p2p.signal`、`p2p.id`，不含驗證碼。App 可先用上述 LAN 流程，無法連線時再使用 P2P。使用 QR 的 `p2p.signal` 作為 websocket 位址，`p2p.id` 為目標裝置 ID；連線的 `file_drop` 必須設為 `true`，不能沿用遠端控制連線。接收者接受請求後，使用手動輸入的驗證碼作為既有 SPAKE2 驗證密語，並沿用專案 P2P 和檔案分享協定。P2P 驗證碼在開始驗證時即消耗，失敗或結束後須關閉並重新開啟接收視窗，以產生新的 QR 和驗證碼。詳細訊息格式請參考 `src/network/protocol.rs`、`src/network/client.rs`、`src/network/share.rs`。
+
+傳送端掃描一次 QR 並輸入一次驗證碼，先嘗試 LAN 的 `/info`；若連線失敗或數秒內逾時，且 QR 含有 P2P 欄位，應自動改用 P2P。驗證碼錯誤等明確驗證失敗應顯示錯誤，不應自動切換。此切換由傳送端執行，Windows 無法代替傳送端選路；未設定協調服務時 QR 僅提供 LAN。P2P 驗證碼使用後請關閉並重新開啟接收視窗取得新碼。
 
 電腦會以類型 `26` 訊息回報進度，後接 UTF-8 JSON：`{"status":"progress","path":"檔案相對路徑","done":已儲存位元組數,"total":總位元組數}`。`done` 和 `total` 是整批檔案的累計數，`path` 是目前正在儲存的檔案；傳輸期間最多約每 250 毫秒回報一次，完成最後資料時會立即回報。傳輸成功或失敗仍以 `completed` 或 `failed` 狀態為準。
 
