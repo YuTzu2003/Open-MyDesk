@@ -25,7 +25,9 @@ jobs:
       - if: runner.os == 'macOS'
         run: bash scripts/build-macos.sh
       - if: runner.os == 'Windows'
-        run: ./scripts/build-windows.ps1 -Package exe
+        run: dotnet tool install --global wix --version 5.0.2
+      - if: runner.os == 'Windows'
+        run: ./scripts/build-windows.ps1 -Package all
       - uses: actions/upload-artifact@v4
         with:
           name: Open-MyDesk-${{ runner.os }}-${{ runner.arch }}
@@ -35,3 +37,4 @@ jobs:
             dist/Open-MyDesk-Linux-*.tar.gz
             dist/Open-MyDesk_*.deb
             dist/Installers/Windows/Open-MyDesk.exe
+            dist/Installers/Windows/*.msi
