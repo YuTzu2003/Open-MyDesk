@@ -166,7 +166,7 @@ impl OpenMyDeskApp {
                     }
                 }
                 if ui
-                    .add_sized([ui.available_width(), 40.0], primary(if en { "Receive files" } else { "接收檔案" }, 0.0))
+                    .add_sized([ui.available_width(), 40.0], primary(if en { "Receive files by QR" } else { "掃碼接收檔案" }, 0.0))
                     .on_hover_text(if en { "Scan the QR code to send files to this computer" } else { "用手機掃 QR Code，把檔案傳到這台電腦" })
                     .clicked()
                 {

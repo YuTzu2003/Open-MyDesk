@@ -72,7 +72,11 @@ impl OpenMyDeskApp {
                         ui.horizontal(|ui| {
                             dot(ui, ONLINE);
                             ui.label(
-                                RichText::new(tr(en, "連線請求", "Connection request"))
+                                RichText::new(if offer.file_drop {
+                                    tr(en, "檔案傳送請求", "File transfer request")
+                                } else {
+                                    tr(en, "連線請求", "Connection request")
+                                })
                                     .size(18.0)
                                     .strong()
                                     .color(Color32::WHITE),
@@ -91,7 +95,11 @@ impl OpenMyDeskApp {
                             ui.add_space(12.0);
                             ui.vertical(|ui| {
                                 ui.label(
-                                    RichText::new(tr(en, "遠端裝置", "Remote device"))
+                                    RichText::new(if offer.file_drop {
+                                        tr(en, "傳送裝置", "Sending device")
+                                    } else {
+                                        tr(en, "遠端裝置", "Remote device")
+                                    })
                                         .size(13.0)
                                         .color(MUTED),
                                 );

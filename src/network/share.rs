@@ -276,6 +276,21 @@ impl Share {
         self.send(session, &message)
     }
 
+    /// Reports bytes saved by the receiver to the mobile sender.
+    pub fn file_drop_progress(&self, session: &str, path: &str, done: u64, total: u64) -> bool {
+        let mut message = vec![26];
+        let Ok(body) = serde_json::to_vec(
+            &serde_json::json!({"status": "progress", "path": path, "done": done, "total": total}),
+        ) else {
+            return false;
+        };
+        if body.len() > 4096 {
+            return false;
+        }
+        message.extend(body);
+        self.send(session, &message)
+    }
+
     /// A message of the other side. Ignored unless `connect` was called.
     pub fn receive(self: &Arc<Self>, session: &str, message: &[u8]) {
         if self.connected(session) {
@@ -759,6 +774,19 @@ pub mod tests {
         std::fs::write(root.join("資料夾\\大檔.bin"), &large).unwrap();
         std::fs::write(root.join("資料夾\\空檔.txt"), b"").unwrap();
         (root, large)
+    }
+
+    #[test]
+    fn file_drop_progress_sends_the_expected_payload() {
+        let share = Share::new(true);
+        let (sender, sent) = channel::<Vec<u8>>();
+        share.connect("session", Box::new(move |message| sender.send(message.to_vec()).is_ok()), false);
+        assert!(share.file_drop_progress("session", "folder\\file.txt", 12, 30));
+        let message = sent.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(message[0], 26);
+        let value: serde_json::Value = serde_json::from_slice(&message[1..]).unwrap();
+        assert_eq!(value, serde_json::json!({"status": "progress", "path": "folder\\file.txt", "done": 12, "total": 30}));
+        assert!(!share.file_drop_progress("session", &"x".repeat(4096), 1, 1));
     }
 
     #[test]

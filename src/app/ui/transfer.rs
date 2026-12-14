@@ -63,11 +63,11 @@ impl OpenMyDeskApp {
             && self.file_drop.session_id.is_none()
             && self.file_drop.code.is_none()
         {
-            self.file_drop.code = Some(remotedesk::receive::one_time_code());
+            self.file_drop.code = self.receiver.as_ref().map(|receiver| receiver.code.clone());
         }
 
         // Take an owned snapshot so the window closure borrows no `self`.
-        let (qr_data, port, host, name, current, count, recent, last_error);
+        let (qr_data, port, host, name, verification_code, current, count, recent, last_error);
         {
             let receiver = self.receiver.as_ref().expect("receiver was just set");
             qr_data = match self.receive_mode {
@@ -76,11 +76,10 @@ impl OpenMyDeskApp {
                     .file_drop
                     .code
                     .as_deref()
-                    .map(|code| {
+                    .map(|_| {
                         receiver.combined_qr(
                             &remotedesk::receive::signaling_url(&self.config.server_url),
                             self.config.device_id.as_deref().unwrap_or_default(),
-                            code,
                         )
                     }),
                 super::super::ReceiveMode::P2p => None,
@@ -88,6 +87,7 @@ impl OpenMyDeskApp {
             port = receiver.port;
             host = receiver.host;
             name = receiver.name.clone();
+            verification_code = receiver.code.clone();
             let shared = receiver
                 .shared
                 .lock()
@@ -111,7 +111,6 @@ impl OpenMyDeskApp {
         }
         let qr_texture = self.qr.as_ref().map(|(_, texture)| texture.clone());
         let folder = remotedesk::config::AppConfig::download_dir().ok();
-        let p2p_code = self.file_drop.code.clone();
         let p2p_used = self.file_drop.used;
         let p2p_session = self.file_drop.session_id.as_deref();
         let p2p_active = p2p_session.is_some_and(|id| {
@@ -173,14 +172,14 @@ impl OpenMyDeskApp {
                     RichText::new(tr(
                         en,
                         if mode == super::super::ReceiveMode::Lan {
-                            "用手機掃描下方 QR Code，在同一個 Wi‑Fi 把檔案傳到這台電腦。"
+                            "1. 掃描 QR Code　2. 輸入驗證碼　3. 選擇檔案。兩台裝置須使用相同 Wi‑Fi。"
                         } else {
-                            "掃描二合一 QR Code；手機會先嘗試區域網路，不通時改用加密 P2P。"
+                            "1. 掃描 QR Code　2. 輸入驗證碼　3. 選擇檔案。"
                         },
                         if mode == super::super::ReceiveMode::Lan {
-                            "Scan the QR code below on the same Wi-Fi to send files to this computer."
+                            "1. Scan the QR code  2. Enter the code  3. Select files. Use the same Wi-Fi."
                         } else {
-                            "Scan the combined QR code. The phone tries LAN first, then encrypted P2P."
+                            "1. Scan the QR code  2. Enter the code  3. Select files."
                         },
                     ))
                         .size(13.0)
@@ -225,6 +224,14 @@ impl OpenMyDeskApp {
                 }
 
                 ui.add_space(14.0);
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new(tr(en, "傳送者輸入此驗證碼", "Enter this code on the sending device")).size(13.0).color(MUTED));
+                    if mode == super::super::ReceiveMode::Lan || !p2p_used {
+                        ui.label(RichText::new(&verification_code).size(30.0).strong().color(ACCENT_TEXT));
+                    }
+                    ui.label(RichText::new(tr(en, "驗證碼未包含在 QR Code 中", "The code is not included in the QR code")).size(12.0).color(MUTED));
+                });
+                ui.add_space(12.0);
                 if mode == super::super::ReceiveMode::Lan {
                     ui.horizontal(|ui| {
                         ui.label(
@@ -255,16 +262,6 @@ impl OpenMyDeskApp {
                         ),
                     };
                 } else {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(tr(en, "一次性驗證碼", "One-time code"))
-                                .size(13.0)
-                                .color(MUTED),
-                        );
-                        if let Some(code) = &p2p_code {
-                            ui.label(RichText::new(code).strong().color(TEXT));
-                        }
-                    });
                     if let Some((file, done, total)) = &p2p_progress.current {
                         ui.separator();
                         ui.add(
@@ -400,7 +397,7 @@ impl OpenMyDeskApp {
         if close {
             self.receiving = false;
         }
-        if let Some(mode) = selected_mode {
+        if let Some(mode) = selected_mode.filter(|mode| *mode != self.receive_mode) {
             if mode == super::super::ReceiveMode::Lan
                 && let Some(offer) = self
                     .incoming_offer
@@ -410,6 +407,7 @@ impl OpenMyDeskApp {
             {
                 self.reject_offer(&offer.session_id, "已切換接收方式");
             }
+            self.receiver.take();
             self.receive_mode = mode;
             self.file_drop.code = None;
             self.file_drop.used = false;
