@@ -692,7 +692,6 @@ unsafe extern "C" fn encode_callback(
     }
     // Keep the Arc alive without taking ownership.
     let shared = unsafe { Arc::increment_strong_count(shared); Arc::from_raw(shared) };
-    let keyframe = unsafe { is_keyframe(sample) };
     let format = unsafe { CMSampleBufferGetFormatDescription(sample) };
     let block = unsafe { CMSampleBufferGetDataBuffer(sample) };
     if block.is_null() {
@@ -708,17 +707,25 @@ unsafe extern "C" fn encode_callback(
         drop(shared);
         return;
     }
+    // Keyframe = any IDR (NAL type 5) NAL anywhere in the sample's AVCC data.
+    // VT's sample-attachments-array path is CFArray-of-CFDictionary which needs
+    // extra FFI; the AVCC scan is cheap and doesn't lie.
+    let keyframe = avcc_contains_idr(&avcc);
     let mut out = Vec::with_capacity(length + 64);
-    if keyframe {
-        // Cache SPS/PPS once, send on every keyframe like the Windows side.
+    {
+        // Always try to refresh SPS/PPS from the format description whenever
+        // VT attaches one. Then on every keyframe prepend them in Annex-B form
+        // — without this, viewers that join mid-stream cannot build a decoder.
         let mut guard = lock(&shared);
-        if guard.header.is_none() {
-            guard.header = Some(unsafe { extract_parameter_sets(format) });
+        if !format.is_null() {
+            let header = unsafe { extract_parameter_sets(format) };
+            if !header.is_empty() {
+                guard.header = Some(header);
+            }
         }
-        if let Some(header) = guard.header.as_ref() {
+        if keyframe && let Some(header) = guard.header.as_ref() {
             out.extend_from_slice(header);
         }
-        drop(guard);
     }
     annexb_from_avcc(&avcc, &mut out);
     let mut guard = lock(&shared);
@@ -727,16 +734,20 @@ unsafe extern "C" fn encode_callback(
     drop(shared);
 }
 
-unsafe fn is_keyframe(sample: CMSampleBufferRef) -> bool {
-    let attachments = unsafe { CMSampleBufferGetSampleAttachmentsArray(sample, 0) };
-    if attachments.is_null() {
-        return true; // Conservative: assume keyframe if we can't tell.
+/// Scans an AVCC-framed H.264 stream for an IDR NAL (type 5).
+fn avcc_contains_idr(avcc: &[u8]) -> bool {
+    let mut i = 0;
+    while i + 4 <= avcc.len() {
+        let len = u32::from_be_bytes([avcc[i], avcc[i + 1], avcc[i + 2], avcc[i + 3]]) as usize;
+        i += 4;
+        if len == 0 || i + len > avcc.len() {
+            break;
+        }
+        if (avcc[i] & 0x1f) == 5 {
+            return true;
+        }
+        i += len;
     }
-    // Attachments is a CFArray of CFDictionary; the kCMSampleAttachmentKey_NotSync
-    // key being absent (or false) means the sample is a keyframe. Reading the
-    // CFArray/CFDictionary requires a small CF dance that we skip here — VT in
-    // real-time mode marks keyframes for us via the frameProperties we passed.
-    // Default to non-keyframe; the force flag on our side decides what we send.
     false
 }
 

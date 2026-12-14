@@ -584,8 +584,11 @@ fn capture_jpeg(quality: u8) -> Result<(u32, u32, Vec<u8>)> {
 }
 
 fn encode_jpeg(captured: &capture_image::RgbaImage, quality: u8) -> Option<Vec<u8>> {
-    let scale = (1600.0 / captured.width() as f64)
-        .min(900.0 / captured.height() as f64)
+    // Raised from 1600×900 so Retina / 2K hosts fall back to JPEG without
+    // looking soft. Larger frames eat more bandwidth, but the Flow controller
+    // dials quality down per acknowledgement when the link is slow.
+    let scale = (1920.0 / captured.width() as f64)
+        .min(1200.0 / captured.height() as f64)
         .min(1.0);
     let width = (f64::from(captured.width()) * scale).round().max(1.0) as u32;
     let height = (f64::from(captured.height()) * scale).round().max(1.0) as u32;
@@ -744,6 +747,29 @@ impl HostInput {
         }
         #[cfg(not(target_os = "linux"))]
         false
+    }
+
+    /// Retry enigo creation. macOS's Enigo::new fails until the user grants
+    /// Accessibility permission; the host boots before that happens, so we
+    /// re-attempt lazily when a controller actually wants to connect.
+    pub fn ensure_ready(&mut self) {
+        if self.enigo.is_some() {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            if wayland::is_wayland() {
+                return; // Wayland path uses WaylandInput, not enigo.
+            }
+            self.enigo = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                Enigo::new(&Settings::default()).ok()
+            }))
+            .unwrap_or(None);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            self.enigo = Enigo::new(&Settings::default()).ok();
+        }
     }
 
     /// Withdraws permission and lets go of everything still held down.

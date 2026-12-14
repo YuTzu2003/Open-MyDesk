@@ -49,6 +49,7 @@ enum ClientRole {
         target_device_id: String,
         controller_name: String,
         unattended: bool,
+        file_drop: bool,
     },
 }
 
@@ -73,10 +74,32 @@ pub fn spawn_controller(
     controller_name: String,
     unattended: bool,
 ) -> ClientHandle {
+    spawn_controller_with_mode(
+        nearby,
+        server_url,
+        target_device_id,
+        controller_name,
+        unattended,
+        false,
+    )
+}
+
+/// Same as `spawn_controller`, but lets the caller flag this connection as a
+/// file-drop transfer so the host routes incoming files instead of switching
+/// into full remote-desktop mode.
+pub fn spawn_controller_with_mode(
+    nearby: bool,
+    server_url: Option<String>,
+    target_device_id: String,
+    controller_name: String,
+    unattended: bool,
+    file_drop: bool,
+) -> ClientHandle {
     let role = ClientRole::Controller {
         target_device_id: target_device_id.clone(),
         controller_name,
         unattended,
+        file_drop,
     };
     spawn_network(async move |mut outbound, events| {
         let status = |text: &str| events.send(NetEvent::Status(text.to_owned()));
@@ -246,6 +269,7 @@ async fn client_loop(
                 target_device_id,
                 controller_name,
                 unattended,
+                file_drop,
             } => {
                 send_text(
                     &mut socket_tx,
@@ -253,7 +277,7 @@ async fn client_loop(
                         target_device_id: target_device_id.clone(),
                         controller_name: controller_name.clone(),
                         unattended: *unattended,
-                        file_drop: false,
+                        file_drop: *file_drop,
                         protocol_version: PROTOCOL_VERSION,
                     },
                 )
