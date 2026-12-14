@@ -313,7 +313,24 @@ impl Share {
             }
             FILES => {
                 let offer = number(&mut body)?;
-                let entries: Vec<Entry> = serde_json::from_slice(body).ok()?;
+                // If the "Receive files" window is open for this session we
+                // treat every parse / acceptance failure as a report-worthy
+                // event so the mobile client knows why nothing arrived.
+                let file_drop = crate::system::has_file_drop_route(session);
+                let entries: Vec<Entry> = match serde_json::from_slice(body) {
+                    Ok(entries) => entries,
+                    Err(_) => {
+                        if file_drop {
+                            self.file_drop_status(
+                                session,
+                                "failed",
+                                0,
+                                Some("無法讀取手機傳送的檔案清單"),
+                            );
+                        }
+                        return None;
+                    }
+                };
                 let acceptable = !entries.is_empty()
                     && entries.len() <= MAX_FILES
                     && entries.iter().all(|entry| safe_path(&entry.path));
@@ -323,12 +340,34 @@ impl Share {
                     offer,
                     entries: Arc::new(entries),
                 };
-                if acceptable {
+                if !acceptable && file_drop {
+                    self.file_drop_status(
+                        session,
+                        "failed",
+                        0,
+                        Some("檔案清單為空、過大或包含不支援的檔名"),
+                    );
+                } else if acceptable {
                     // Route to a file-drop receiver first; fall back to the
                     // system clipboard only if no receiver claims the session.
                     // This keeps headless Windows file-drop sessions working
                     // even when the clipboard backend is unavailable.
-                    if let Err(files) = crate::system::route_received_files(files) {
+                    if file_drop {
+                        let count = files.entries.len();
+                        match crate::system::route_received_files(files) {
+                            Ok(()) => {
+                                self.file_drop_status(session, "accepted", count, None);
+                            }
+                            Err(_) => {
+                                self.file_drop_status(
+                                    session,
+                                    "failed",
+                                    0,
+                                    Some("電腦的接收工作程序已停止"),
+                                );
+                            }
+                        }
+                    } else if let Err(files) = crate::system::route_received_files(files) {
                         lock(&self.system).as_ref()?.set_files(files);
                     }
                 }
