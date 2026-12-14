@@ -210,15 +210,6 @@ impl OpenMyDeskApp {
                                 show_embedded(ui, texture, rect);
                             });
                     });
-                } else if mode == super::super::ReceiveMode::P2p && !p2p_ready {
-                    note(
-                        ui,
-                        tr(
-                            en,
-                            "請先在設定 -> 連線設定伺服器網址，再啟用跨網路接收。",
-                            "Please set the server URL first in Settings -> Connection.",
-                        ),
-                    );
                 } else if mode == super::super::ReceiveMode::P2p && p2p_used {
                     note(
                         ui,

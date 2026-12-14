@@ -5,6 +5,8 @@
 
 Open-MyDesk 是一個跨平台遠端桌面專案，可透過裝置ID在區域網路或跨網路連線，遠端觀看畫面並操作電腦；連線需要被控端同意，或使用預先設定的密碼。
 
+其他文件：[跨平台說明](docs/NATIVE.md)、[跨網路與協調服務](docs/P2P.md)、[檔案傳輸對接](docs/FILE-TRANSFER-APP.md)、[開發與功能規劃](docs/DEVELOPMENT.md)。
+
 ## 下載使用
 
 從 [GitHub Releases](https://github.com/YuTzu2003/Open-MyDesk/releases) 下載適用系統的版本，軟體套件實際發佈狀態請以 Releases 頁面為準。
