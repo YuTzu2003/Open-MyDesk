@@ -117,7 +117,9 @@ impl OpenMyDeskApp {
                     let address = address.map(|address| address.to_string());
                     self.history.note(|history| {
                         let address = address.as_deref();
-                        history.begin(&session_id, true, &controller_name, None, address)
+                        history.begin(&session_id, true, &controller_name, None, address)?;
+                        if file_drop { history.file_drop(&session_id)?; }
+                        Ok(())
                     });
                     self.prune_auth_failures();
                     // A receive window must never reclassify remote-control offers.

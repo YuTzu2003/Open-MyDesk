@@ -125,12 +125,17 @@ impl OpenMyDeskApp {
         });
         let p2p_connecting = p2p_session.is_some() && !p2p_active;
         let p2p_progress = lock(&self.file_drop.progress).clone();
+        let transfer_started = p2p_session.is_some()
+            || p2p_progress.received_files > 0
+            || current.is_some()
+            || count > 0;
         let mode = self.receive_mode;
         // Keep progress ticking while files arrive.
         ctx.request_repaint_after(Duration::from_millis(300));
 
         let mut close = false;
         egui::Window::new(tr(en, "接收檔案", "Receive files"))
+            .title_bar(false)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
@@ -145,30 +150,50 @@ impl OpenMyDeskApp {
                         spread: 1,
                         color: Color32::from_black_alpha(58),
                     })
-                    .inner_margin(Margin::symmetric(24, 22)),
+                    .inner_margin(Margin::ZERO),
             )
             .show(ctx, |ui| {
-                ui.set_width(380.0);
-                ui.label(
-                    RichText::new(tr(en, "接收檔案", "Receive files"))
-                        .size(21.0)
-                        .strong()
-                        .color(ACCENT_TEXT),
-                );
-                ui.add_space(2.0);
+                Frame::new()
+                    .fill(Color32::from_rgb(25, 42, 67))
+                    .corner_radius(CornerRadius {
+                        nw: 13,
+                        ne: 13,
+                        sw: 0,
+                        se: 0,
+                    })
+                    .inner_margin(Margin::symmetric(24, 13))
+                    .show(ui, |ui| {
+                        ui.set_width(428.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                RichText::new(tr(en, "接收檔案", "Receive files"))
+                                    .size(18.0)
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            );
+                        });
+                    });
+                ui.set_width(428.0);
+                Frame::new()
+                    .inner_margin(Margin::symmetric(24, 22))
+                    .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.add_space(8.0);
-                ui.label(RichText::new(tr(en, "傳送步驟", "How to send"))
-                    .size(14.0).strong().color(TEXT));
-                for step in [
-                    tr(en, "1  掃描 QR Code", "1  Scan the QR code"),
-                    tr(en, "2  在傳送裝置輸入下方驗證碼", "2  Enter the code below on the sending device"),
-                    tr(en, "3  選擇檔案並傳送", "3  Select and send files"),
-                ] {
-                    ui.label(RichText::new(step).size(13.0).strong().color(ACCENT_TEXT));
-                }
-                if mode == super::super::ReceiveMode::Lan {
-                    note(ui, tr(en, "兩台裝置須使用相同 Wi‑Fi。", "Both devices must use the same Wi-Fi."));
-                }
+                if !transfer_started {
+                ui.vertical_centered(|ui| {
+                    ui.label(RichText::new(tr(en, "傳送步驟", "How to send"))
+                        .size(14.0).strong().color(TEXT));
+                    for step in [
+                        tr(en, "1  掃描 QR Code", "1  Scan the QR code"),
+                        tr(en, "2  在傳送裝置輸入下方驗證碼", "2  Enter the code below on the sending device"),
+                        tr(en, "3  選擇檔案並傳送", "3  Select and send files"),
+                    ] {
+                        ui.label(RichText::new(step).size(13.0).strong().color(ACCENT_TEXT));
+                    }
+                    if mode == super::super::ReceiveMode::Lan {
+                        ui.label(RichText::new(tr(en, "兩台裝置須使用相同 Wi‑Fi。", "Both devices must use the same Wi-Fi.")).size(13.0).color(MUTED));
+                    }
+                });
                 ui.add_space(10.0);
 
                 if let Some(texture) = &qr_texture {
@@ -207,6 +232,7 @@ impl OpenMyDeskApp {
                     note(ui, tr(en, "無法產生 QR Code", "Failed to generate QR code"));
                 }
 
+                if !p2p_used {
                 ui.add_space(14.0);
                 ui.vertical_centered(|ui| {
                     ui.label(RichText::new(tr(en, "傳送者輸入此驗證碼", "Enter this code on the sending device")).size(13.0).color(MUTED));
@@ -221,6 +247,8 @@ impl OpenMyDeskApp {
                     }
 
                 });
+                }
+                }
                 ui.add_space(12.0);
                 if mode == super::super::ReceiveMode::Lan {
                     ui.horizontal(|ui| {
@@ -274,7 +302,7 @@ impl OpenMyDeskApp {
                             })
                             .text(format!("{} / {}", human(*done), human(*total))),
                         );
-                    } else if p2p_active {
+                    } else if p2p_active && p2p_progress.received_files == 0 {
                         note(
                             ui,
                             tr(
@@ -283,8 +311,12 @@ impl OpenMyDeskApp {
                                 "Connected; waiting for the phone to send files.",
                             ),
                         );
+                    } else if p2p_active {
+                        note(ui, tr(en, "已連線，可繼續傳送檔案。", "Connected; ready for more files."));
                     } else if p2p_connecting {
                         note(ui, tr(en, "正在驗證 P2P 工作階段。", "Authenticating the P2P session."));
+                    } else if p2p_used && transfer_started {
+                        note(ui, tr(en, "連線已結束。請關閉並重新開啟視窗以接收新檔案。", "Connection ended. Close and reopen this window to receive more files."));
                     }
                     if p2p_progress.received_files > 0 {
                         ui.label(
@@ -380,6 +412,7 @@ impl OpenMyDeskApp {
                         close = true;
                     }
                 });
+                    });
             });
 
         if close {
