@@ -26,11 +26,11 @@ chmod +x open-mydesk
 ./open-mydesk
 ```
 
-目前測試目標是 X11。如果登入的是 Wayland，請改用 Xorg 桌面工作階段。Linux 系統若缺少圖形函式庫，程式可能無法啟動。
+X11 是目前 Linux 自動桌面測試的主要目標。Wayland 也可使用，但畫面擷取需要 `grim`，且桌面環境需相容；若缺少 `grim`，可在 Debian／Ubuntu 執行 `sudo apt install grim`。遠端滑鼠與鍵盤操作需要 `ydotool`；文字輸入可使用 `wtype`，或由 `ydotool` 提供。缺少輸入工具時，部分或全部遠端輸入功能將無法使用。Linux 系統若缺少圖形函式庫，程式可能無法啟動。
 
 ### 樹莓派（ARM64）
 
-支援目標為 64 位元 Raspberry Pi OS 的 X11 桌面。執行 `uname -m` 確認顯示 `aarch64`，並執行 `echo $XDG_SESSION_TYPE` 確認顯示 `x11`。若目前是 Wayland，請在系統設定切換至 X11 並重新登入。無桌面的 Raspberry Pi OS Lite 不能直接作為桌面被控端。
+支援目標為 64 位元 Raspberry Pi OS 桌面。X11 工作階段可直接使用；Wayland（例如 Raspberry Pi OS 的 labwc）需安裝 `grim` 進行畫面擷取，並依需求安裝 `ydotool` 與 `wtype` 啟用遠端輸入。可執行 `uname -m` 確認架構為 `aarch64`，並查看 `echo $XDG_SESSION_TYPE` 判斷目前使用的桌面工作階段。無桌面的 Raspberry Pi OS Lite 不能直接作為桌面被控端。
 
 ARM64 套件完成建置並發布後，下載 `Open-MyDesk-Linux-aarch64.tar.gz`，使用以下指令：
 
