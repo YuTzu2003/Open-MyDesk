@@ -52,6 +52,7 @@ pub struct Record {
     /// With the password, instead of someone confirming.
     pub by_password: Option<bool>,
     pub control: bool,
+    pub file_drop: bool,
     pub began: Option<DateTime<Utc>>,
     pub connected: Option<DateTime<Utc>>,
     pub ended: Option<DateTime<Utc>>,
@@ -100,6 +101,14 @@ impl History {
                 reason TEXT NOT NULL DEFAULT '');
             CREATE INDEX IF NOT EXISTS connections_by_time ON connections(incoming, began);",
         )?;
+        let has_file_drop = {
+            let mut columns = db.prepare("PRAGMA table_info(connections)")?;
+            let names = columns.query_map([], |row| row.get::<_, String>(1))?;
+            names.collect::<rusqlite::Result<Vec<_>>>()?.iter().any(|name| name == "file_drop")
+        };
+        if !has_file_drop {
+            db.execute("ALTER TABLE connections ADD COLUMN file_drop INTEGER NOT NULL DEFAULT 0", [])?;
+        }
         // What the app could not finish because it was ended itself.
         db.execute(
             "UPDATE connections SET open=0,
@@ -189,6 +198,11 @@ impl History {
         Ok(())
     }
 
+    pub fn file_drop(&self, session: &str) -> Result<()> {
+        self.db.execute("UPDATE connections SET file_drop=1 WHERE session=?1", [session])?;
+        Ok(())
+    }
+
     pub fn address(&self, session: &str, address: &str) -> Result<()> {
         self.db.execute(
             "UPDATE connections SET address=?2 WHERE session=?1",
@@ -237,7 +251,7 @@ impl History {
     pub fn list(&self, incoming: bool, limit: u32) -> Result<Vec<Record>> {
         let mut query = self.db.prepare(
             "SELECT name,device_id,address,by_password,control,began,connected,ended,open,
-                outcome,reason
+                outcome,reason,file_drop
             FROM connections WHERE incoming=?1 ORDER BY began DESC, rowid DESC LIMIT ?2",
         )?;
         Ok(query
@@ -254,6 +268,7 @@ impl History {
                     open: row.get(8)?,
                     outcome: Outcome::parse(&row.get::<_, String>(9)?),
                     reason: row.get(10)?,
+                    file_drop: row.get(11)?,
                 })
             })?
             .collect::<rusqlite::Result<_>>()?)

@@ -104,7 +104,7 @@ pub(crate) fn english_only(ui: &Ui, field: &egui::Response) {
 }
 
 pub(crate) fn filled(label: &str, width: f32, fill: Color32) -> Button<'_> {
-    let color = if fill == DANGER { Color32::WHITE } else { TEXT };
+    let color = if fill == DANGER || fill == ACCENT { Color32::WHITE } else { TEXT };
     centered(RichText::new(label).color(color))
         .fill(fill)
         .stroke(Stroke::new(
@@ -112,7 +112,7 @@ pub(crate) fn filled(label: &str, width: f32, fill: Color32) -> Button<'_> {
             if fill == DANGER {
                 DANGER
             } else {
-                Color32::from_rgb(79, 106, 28)
+                ACCENT
             },
         ))
         .min_size(vec2(width, CONTROL_HEIGHT))

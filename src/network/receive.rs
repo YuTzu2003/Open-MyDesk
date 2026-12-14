@@ -2,9 +2,9 @@
 //!
 //! The computer opens a short-lived HTTPS endpoint and shows a QR code; a phone
 //! (or any second device) on the same network scans it and uploads files. The
-//! QR carries the address, a one-time token and the certificate fingerprint, so
-//! the phone pins this exact self-signed certificate and no one else can read or
-//! inject the transfer. The endpoint only runs while the "receive files" screen
+//! QR carries the address, a token and the certificate fingerprint. The sender
+//! pins the certificate and separately supplies the code shown on the receiver.
+//! The endpoint only runs while the "receive files" screen
 //! is open, and the token stops working once the receiver is dropped.
 //!
 //! This is the LAN half of the file-transfer feature (see `docs/FILE-TRANSFER`);
@@ -77,6 +77,8 @@ struct Endpoint {
     dir: PathBuf,
     name: String,
     token: String,
+    code: String,
+    failures: Arc<Mutex<usize>>,
     limits: Limits,
     shared: Arc<Mutex<Shared>>,
 }
@@ -88,6 +90,7 @@ pub struct Receiver {
     thread: Option<JoinHandle<()>>,
     pub port: u16,
     pub token: String,
+    pub code: String,
     /// SHA-256 of the TLS certificate, as lowercase hex, for the QR's `fp`.
     pub fingerprint: String,
     /// The best guess at this computer's address on the local network.
@@ -113,6 +116,7 @@ impl Receiver {
         let key = identity.signing_key.serialize_der();
         let fingerprint = hex(&Sha256::digest(&certificate));
         let token = uuid::Uuid::new_v4().simple().to_string();
+        let code = one_time_code();
 
         // Learn the port here so the QR can carry it, then hand the socket over.
         let listener = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, DEFAULT_PORT))
@@ -125,6 +129,8 @@ impl Receiver {
             dir,
             name: name.clone(),
             token: token.clone(),
+            code: code.clone(),
+            failures: Arc::new(Mutex::new(0)),
             limits,
             shared: shared.clone(),
         };
@@ -140,6 +146,7 @@ impl Receiver {
             thread: Some(thread),
             port,
             token,
+            code,
             fingerprint,
             host: local_ipv4(),
             name,
@@ -163,20 +170,19 @@ impl Receiver {
     }
 
     /// A combined URI for apps that can try LAN first and fall back to P2P.
-    pub fn combined_qr(&self, signal: &str, device_id: &str, code: &str) -> String {
+    pub fn combined_qr(&self, signal: &str, device_id: &str) -> String {
         let host = self
             .host
             .map(|ip| ip.to_string())
             .unwrap_or_else(|| "0.0.0.0".to_owned());
         format!(
-            "openmydesk://transfer?v=1&name={name}&lan.host={host}&lan.port={port}&lan.token={token}&lan.fp={fp}&p2p.signal={signal}&p2p.id={id}&p2p.code={code}",
+            "openmydesk://transfer?v=1&name={name}&lan.host={host}&lan.port={port}&lan.token={token}&lan.fp={fp}&p2p.signal={signal}&p2p.id={id}",
             name = encode(&self.name),
             port = self.port,
             token = encode(&self.token),
             fp = encode(&format!("sha256:{}", self.fingerprint)),
             signal = encode(signal),
             id = encode(device_id),
-            code = encode(code),
         )
     }
 }
@@ -217,12 +223,11 @@ pub fn signaling_url(server_url: &str) -> String {
 }
 
 /// Builds the cross-network URI for the existing signaling and P2P session.
-pub fn p2p_qr(signal: &str, device_id: &str, code: &str, name: &str) -> String {
+pub fn p2p_qr(signal: &str, device_id: &str, name: &str) -> String {
     format!(
-        "openmydesk://transfer?v=1&mode=p2p&signal={signal}&id={id}&code={code}&name={name}",
+        "openmydesk://transfer?v=1&mode=p2p&signal={signal}&id={id}&name={name}",
         signal = encode(signal),
         id = encode(device_id),
-        code = encode(code),
         name = encode(name),
     )
 }
@@ -296,11 +301,35 @@ struct Info {
 }
 
 fn authorized(context: &Endpoint, headers: &HeaderMap) -> bool {
-    headers
+    let token_valid = headers
         .get(AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
-        .is_some_and(|token| constant_eq(token.as_bytes(), context.token.as_bytes()))
+        .is_some_and(|token| constant_eq(token.as_bytes(), context.token.as_bytes()));
+    if !token_valid {
+        return false;
+    }
+    // Lock the receive session after repeated failed guesses. Reopening the
+    // window creates a new QR, token and code and clears the failure count.
+    let mut failures = lock(&context.failures);
+    if *failures >= 5 {
+        lock(&context.shared).last_error = Some("驗證失敗次數過多，請關閉接收視窗再重新開啟".into());
+        return false;
+    }
+    let code_valid = headers.get("x-openmydesk-code")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|code| constant_eq(code.trim().to_ascii_uppercase().as_bytes(), context.code.as_bytes()));
+    if !code_valid {
+        *failures += 1;
+        lock(&context.shared).last_error = Some(if *failures >= 5 {
+            "驗證失敗次數過多，請關閉接收視窗再重新開啟".into()
+        } else {
+            "傳送者輸入的驗證碼不正確".into()
+        });
+    } else {
+        lock(&context.shared).last_error = None;
+    }
+    code_valid
 }
 
 async fn info(
@@ -477,6 +506,7 @@ mod tests {
         assert!(qr.contains(&format!("port={}", receiver.port)));
         assert!(qr.contains(&format!("token={}", receiver.token)));
         assert!(qr.contains("fp=sha256:"));
+        assert!(!qr.contains(&receiver.code));
         // The name is percent-encoded: no raw space or non-ASCII in the URI.
         assert!(qr.contains("name=") && !qr.contains("辦公室 電腦"));
         // A SHA-256 fingerprint is 64 hex characters.
@@ -496,23 +526,44 @@ mod tests {
     }
 
     #[test]
-    fn p2p_qr_contains_signal_device_and_six_character_code() {
+    fn p2p_qr_omits_verification_code() {
         let code = one_time_code();
-        let qr = p2p_qr("wss://signal.example/key/ws", "ABCDEF123456", &code, "Office PC");
+        let qr = p2p_qr("wss://signal.example/key/ws", "ABCDEF123456", "Office PC");
         assert!(qr.contains("mode=p2p"));
         assert!(qr.contains("signal=wss%3A%2F%2Fsignal.example%2Fkey%2Fws"));
         assert!(qr.contains("id=ABCDEF123456"));
-        assert!(qr.contains(&format!("code={code}")));
+        assert!(!qr.contains(&code));
         assert!(qr.contains("name=Office%20PC"));
         assert_eq!(code.len(), 6);
         assert!(code.bytes().all(|byte| b"ABCDEFGHJKMNPQRSTUVWXYZ23456789".contains(&byte)));
     }
 
     #[test]
+    fn lan_requires_code_and_locks_after_five_failed_attempts() {
+        let context = Endpoint {
+            dir: PathBuf::new(), name: "test".into(), token: "token".into(),
+            code: "AB2CD3".into(), failures: Arc::new(Mutex::new(0)),
+            limits: Limits::default(), shared: Arc::new(Mutex::new(Shared::default())),
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert("x-openmydesk-code", "AB2CD3".parse().unwrap());
+        assert!(!authorized(&context, &headers));
+        headers.insert(AUTHORIZATION, "Bearer token".parse().unwrap());
+        headers.insert("x-openmydesk-code", "ab2cd3".parse().unwrap());
+        assert!(authorized(&context, &headers));
+        headers.insert("x-openmydesk-code", "WRONG".parse().unwrap());
+        for _ in 0..5 { assert!(!authorized(&context, &headers)); }
+        headers.insert("x-openmydesk-code", "AB2CD3".parse().unwrap());
+        assert!(!authorized(&context, &headers));
+    }
+
+    #[test]
     fn combined_qr_contains_lan_and_p2p_fields() {
         let dir = std::env::temp_dir().join(format!("omd-combined-{}", uuid::Uuid::new_v4()));
         let receiver = Receiver::start(dir.clone(), "Office PC".into(), Limits::default()).unwrap();
-        let qr = receiver.combined_qr("wss://signal.example/key/ws", "ABCDEF123456", "AB2CD3");
+        let qr = receiver.combined_qr("wss://signal.example/key/ws", "ABCDEF123456");
+        assert!(!qr.contains(&receiver.code));
+        assert!(!qr.contains("p2p.code="));
         for field in [
             "lan.host=",
             "lan.port=",
@@ -520,7 +571,6 @@ mod tests {
             "lan.fp=sha256%3A",
             "p2p.signal=wss%3A%2F%2Fsignal.example%2Fkey%2Fws",
             "p2p.id=ABCDEF123456",
-            "p2p.code=AB2CD3",
         ] {
             assert!(qr.contains(field), "missing {field} in {qr}");
         }

@@ -41,6 +41,18 @@ pub fn stop_receiving_file_drop(session: &str) {
     }
 }
 
+/// True when there is a file-drop receiver registered for this session, so the
+/// share layer can distinguish "mobile-app file-drop" from "regular clipboard
+/// file offer" and send specific status messages back.
+pub(crate) fn has_file_drop_route(session: &str) -> bool {
+    FILE_DROP_ROUTES.get().is_some_and(|routes| {
+        routes
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .contains_key(session)
+    })
+}
+
 /// Delivers parsed clipboard file offers to a registered FileDrop worker.
 /// Returns the files unchanged when no such session is registered.
 pub(crate) fn route_received_files(files: RemoteFiles) -> Result<(), RemoteFiles> {

@@ -117,32 +117,19 @@ impl OpenMyDeskApp {
                     let address = address.map(|address| address.to_string());
                     self.history.note(|history| {
                         let address = address.as_deref();
-                        history.begin(&session_id, true, &controller_name, None, address)
+                        history.begin(&session_id, true, &controller_name, None, address)?;
+                        if file_drop { history.file_drop(&session_id)?; }
+                        Ok(())
                     });
                     self.prune_auth_failures();
-                    // If the "Receive files" window is open with a pending P2P
-                    // one-time code, any incoming offer is treated as a file
-                    // drop regardless of the controller-declared flag. SPAKE2
-                    // still validates with that code, so only the holder of the
-                    // QR can connect; the flag just steers what the host does
-                    // after. This keeps mobile clients working when they omit
-                    // the flag (treating file transfer as a full remote).
+                    // A receive window must never reclassify remote-control offers.
                     let pending_drop = self.file_drop.code.is_some() && !self.file_drop.used;
-                    let file_drop = if file_drop || pending_drop {
-                        if pending_drop {
-                            true
-                        } else {
-                            let reason = self.t(
-                                "目前沒有待處理的檔案接收請求",
-                                "no pending file receive request",
-                            );
-                            self.notice = reason.to_owned();
-                            self.reject_offer(&session_id, reason);
-                            return;
-                        }
-                    } else {
-                        false
-                    };
+                    if file_drop && !pending_drop {
+                        let reason = self.t("目前沒有待處理的檔案接收請求", "no pending file receive request");
+                        self.notice = reason.to_owned();
+                        self.reject_offer(&session_id, reason);
+                        return;
+                    }
                     if self.auth_failures.len() >= 5 {
                         self.reject_offer(&session_id, "驗證嘗試過多，請稍後再試");
                         return;
@@ -822,8 +809,13 @@ fn start_file_drop_saver(
                     .filter(|entry| !entry.folder)
                     .map(|entry| entry.size)
                     .sum();
+                let mut last_report = std::time::Instant::now() - std::time::Duration::from_secs(1);
                 let result = share::save_into(&files, &dir, |path, done, total| {
                     lock(&worker_progress).current = Some((path.to_owned(), done, total));
+                    if done == total || last_report.elapsed() >= std::time::Duration::from_millis(250) {
+                        share.file_drop_progress(&session_id, path, done, total);
+                        last_report = std::time::Instant::now();
+                    }
                 });
                 let mut progress = lock(&worker_progress);
                 progress.current = None;

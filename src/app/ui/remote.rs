@@ -571,7 +571,7 @@ pub(crate) fn bar_button(
         };
         painter.rect_filled(rect, 4.0, fill);
     }
-    let color = if on { ACCENT } else { Color32::from_gray(225) };
+    let color = if on { Color32::from_rgb(150, 185, 220) } else { Color32::from_gray(225) };
     let stroke = Stroke::new(1.6, color);
     let center = rect.center();
     match icon {
