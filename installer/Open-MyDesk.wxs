@@ -42,6 +42,12 @@
                 Source="target\release\open-mydesk-server.exe"
                 KeyPath="yes" />
         </Component>
+        <Component Id="ServiceExe" Bitness="always64">
+          <File Id="ServiceExeFile"
+                Name="Open-MyDesk-Service.exe"
+                Source="target\release\open-mydesk-service.exe"
+                KeyPath="yes" />
+        </Component>
         <Component Id="Docs" Bitness="always64">
           <File Id="README.md" Source="README.md" KeyPath="yes" />
         </Component>
@@ -82,6 +88,7 @@
     <Feature Id="Main" Title="Open-MyDesk" Level="1">
       <ComponentRef Id="MainExe" />
       <ComponentRef Id="ServerExe" />
+      <ComponentRef Id="ServiceExe" />
       <ComponentRef Id="Docs" />
       <ComponentRef Id="Shortcuts" />
     </Feature>

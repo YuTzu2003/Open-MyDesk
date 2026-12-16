@@ -339,6 +339,12 @@ impl HostMedia {
                 return;
             }
             *lock(&self.capture_beat) = Instant::now();
+            // The SetThreadDesktop path is parked: on real multi-session
+            // machines (Fast User Switching / RDP / OEM shells) this user-side
+            // approach can't reach secure desktops in other sessions, and the
+            // attempts caused local-desktop input freezes. Needs a per-session
+            // helper architecture instead. Keeps the lock-screen hint from
+            // screen_available() as the safe fallback.
             let session = lock(&self.session).clone();
             if session != current {
                 current = session;
@@ -355,10 +361,16 @@ impl HostMedia {
                 continue;
             };
             let settings = *lock(&self.settings);
+            let secure_desktop = !screen_available();
             if checked.elapsed() > Duration::from_millis(500) {
                 checked = Instant::now();
-                // Otherwise the viewer only sees that nothing happens.
-                let blocked = !screen_available();
+                // If the service-helper is streaming Winlogon captures to
+                // C:\ProgramData\Open-MyDesk\winlogon-capture.jpg, treat
+                // "blocked" as NOT blocked — the viewer will see the helper's
+                // frame via the branch below.
+                let raw_blocked = secure_desktop;
+                let has_helper_frame = raw_blocked && helper_frame_fresh();
+                let blocked = raw_blocked && !has_helper_frame;
                 if blocked != reported {
                     reported = blocked;
                     let message = blocked_message(blocked);
@@ -367,6 +379,21 @@ impl HostMedia {
                 if encoder.as_ref().is_some_and(|e| e.outdated(settings)) {
                     encoder = None;
                 }
+            }
+            // Stop the normal encoder as soon as the input desktop changes.
+            // It may continue returning stale frames after Windows is locked.
+            // Handle the helper before trying to recreate that encoder.
+            if secure_desktop {
+                encoder = None;
+                if let Some((w, h, bytes)) = read_helper_frame() {
+                    if let Err(error) = self.send_helper_jpeg(session, &outbound, &mut jpeg, w, h, bytes) {
+                        *lock(&self.problem) = format!("{error:#}");
+                    }
+                } else {
+                    self.tell(&outbound, session, "對方電腦停在鎖定畫面或系統管理員確認視窗");
+                }
+                thread::sleep(Duration::from_millis(100));
+                continue;
             }
             let plain = lock(&self.plain).as_ref() == Some(session);
             let wants_video = cfg!(any(windows, target_os = "macos", target_os = "linux"))
@@ -395,9 +422,10 @@ impl HostMedia {
                 continue;
             }
             let Some(active) = &mut encoder else {
+                // Secure desktop with no helper serving frames: just send the
+                // overlay hint until the helper comes online or the screen
+                // unlocks.
                 if reported {
-                    // Lock screen or UAC: BitBlt would return an all-black
-                    // frame. Let the blocked overlay stand on its own.
                     self.tell(&outbound, session, "對方電腦停在鎖定畫面或系統管理員確認視窗");
                     thread::sleep(Duration::from_millis(200));
                     continue;
@@ -510,6 +538,147 @@ impl HostMedia {
         send_payload(&self.crypto, outbound, session, &payload);
         Ok(())
     }
+
+    /// Streams a JPEG captured by the SYSTEM service-helper (which can see
+    /// Winlogon / secure desktops) to the viewer as a Frame payload. Reuses
+    /// the normal JpegStream pacing so the viewer acks the way it does for
+    /// plain-mode frames.
+    fn send_helper_jpeg(
+        &self,
+        session: &str,
+        outbound: &UnboundedSender<Outbound>,
+        stream: &mut JpegStream,
+        width: u32,
+        height: u32,
+        jpeg: Vec<u8>,
+    ) -> Result<()> {
+        if !stream.due(*lock(&self.jpeg_acknowledged)) {
+            return Ok(());
+        }
+        if stream.last == jpeg {
+            return Ok(());
+        }
+        let payload = SecurePayload::Frame {
+            width,
+            height,
+            jpeg_base64: STANDARD.encode(&jpeg),
+        };
+        stream.last = jpeg;
+        stream.sent = Some(Instant::now());
+        send_payload(&self.crypto, outbound, session, &payload);
+        Ok(())
+    }
+}
+
+/// Max age of the helper's snapshot that still counts as "live". The helper
+/// writes every ~400 ms; give it ample slack.
+#[cfg(windows)]
+const HELPER_FRAME_MAX_AGE: Duration = Duration::from_secs(3);
+
+#[cfg(windows)]
+fn helper_frame_path() -> std::path::PathBuf {
+    std::path::PathBuf::from("C:\\ProgramData\\Open-MyDesk\\winlogon-capture.jpg")
+}
+
+/// Returns true if the helper's snapshot exists and was written within the
+/// `HELPER_FRAME_MAX_AGE` window. Does NOT read the bytes.
+#[cfg(windows)]
+fn helper_frame_fresh() -> bool {
+    let path = helper_frame_path();
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return false;
+    };
+    let Ok(modified) = meta.modified() else {
+        return false;
+    };
+    match std::time::SystemTime::now().duration_since(modified) {
+        Ok(age) => age <= HELPER_FRAME_MAX_AGE,
+        Err(_) => true, // Clock skew: modified is in the future, treat as fresh.
+    }
+}
+
+/// Reads the helper's snapshot. The file is `[8-byte LE unix millis][JPEG]`.
+/// Returns `(width, height, jpeg_bytes)` on success. Width/height are read
+/// back by decoding the JPEG header.
+#[cfg(windows)]
+fn read_helper_frame() -> Option<(u32, u32, Vec<u8>)> {
+    if !helper_frame_fresh() {
+        return None;
+    }
+    let raw = std::fs::read(helper_frame_path()).ok()?;
+    if raw.len() < 16 {
+        return None;
+    }
+    let jpeg = raw[8..].to_vec();
+    // Decode just enough to get width/height.
+    let decoded = image::ImageReader::with_format(
+        std::io::Cursor::new(&jpeg),
+        image::ImageFormat::Jpeg,
+    )
+    .into_dimensions()
+    .ok()?;
+    Some((decoded.0, decoded.1, jpeg))
+}
+
+#[cfg(not(windows))]
+fn helper_frame_fresh() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+fn read_helper_frame() -> Option<(u32, u32, Vec<u8>)> {
+    None
+}
+
+/// TCP loopback port the helper listens on. Mirrors RustDesk's convention of
+/// using a fixed port for service↔child IPC.
+#[cfg(windows)]
+pub const HELPER_INPUT_PORT: u16 = 21120;
+
+#[cfg(windows)]
+static HELPER_CONN: std::sync::Mutex<Option<std::net::TcpStream>> = std::sync::Mutex::new(None);
+
+/// Sends an `InputAction` to the SYSTEM service-helper over a persistent
+/// loopback TCP connection, as a single `\n`-terminated JSON line. Returns
+/// true on success. Opens the connection lazily; drops it on write error so
+/// the next call reconnects.
+#[cfg(windows)]
+fn forward_to_helper(action: &InputAction) -> bool {
+    use std::io::Write as _;
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    if !helper_frame_fresh() {
+        return false;
+    }
+    let Ok(json) = serde_json::to_string(action) else {
+        return false;
+    };
+    let mut slot = HELPER_CONN.lock().unwrap_or_else(|p| p.into_inner());
+    if slot.is_none() {
+        let conn = TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], HELPER_INPUT_PORT)),
+            Duration::from_millis(200),
+        );
+        match conn {
+            Ok(s) => {
+                let _ = s.set_nodelay(true);
+                let _ = s.set_write_timeout(Some(Duration::from_millis(200)));
+                *slot = Some(s);
+            }
+            Err(_) => return false,
+        }
+    }
+    if let Some(stream) = slot.as_mut() {
+        let mut line = json.into_bytes();
+        line.push(b'\n');
+        if stream.write_all(&line).is_ok() {
+            return true;
+        }
+        // Write failed: drop the connection so the next call reconnects.
+        *slot = None;
+    }
+    false
 }
 
 /// Acknowledges a plain picture, which has no number of its own.
@@ -839,6 +1008,14 @@ impl HostInput {
 
     fn apply(&mut self, session: &str, action: InputAction) {
         if self.allowed.as_deref() != Some(session) {
+            return;
+        }
+        // At a secure desktop (Winlogon / Screen-saver), forward the event
+        // over a persistent TCP loopback to the SYSTEM service-helper. Its
+        // thread is attached to the current input desktop and injects via
+        // enigo, so keystrokes reach the credential-provider UI.
+        #[cfg(windows)]
+        if !remotedesk::session::screen_available() && forward_to_helper(&action) {
             return;
         }
         match action {

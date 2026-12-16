@@ -3426,6 +3426,7 @@ dependencies = [
  "futures-util",
  "hkdf",
  "image 0.25.10",
+ "libc",
  "openh264",
  "qrcode",
  "quinn",

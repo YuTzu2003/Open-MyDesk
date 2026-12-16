@@ -10,3 +10,5 @@ pub mod video;
 pub use network::{client, crypto, database, host, lan, p2p, protocol, receive, relay, share, stun};
 pub use storage::{audit, config, history, peers};
 pub use system::{clipboard, keyboard, keycodes, session, specs, wallpaper};
+#[cfg(windows)]
+pub use system::service;

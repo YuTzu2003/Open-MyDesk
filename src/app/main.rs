@@ -303,6 +303,11 @@ struct OpenMyDeskApp {
     /// Whether `can_take_over` is known by now.
     take_over_known: Arc<AtomicBool>,
     changing_take_over: Option<Receiver<Result<(), String>>>,
+    /// Whether the secure-desktop service is installed.
+    service_installed: Arc<AtomicBool>,
+    /// Whether `service_installed` has been checked yet.
+    service_known: Arc<AtomicBool>,
+    changing_service: Option<Receiver<Result<(), String>>>,
     host_auth_deadline: Option<Instant>,
     auth_failures: VecDeque<Instant>,
     host_reregister_attempted: bool,
@@ -463,6 +468,9 @@ impl OpenMyDeskApp {
             can_take_over: Arc::default(),
             take_over_known: Arc::default(),
             changing_take_over: None,
+            service_installed: Arc::new(AtomicBool::new(false)),
+            service_known: Arc::new(AtomicBool::new(false)),
+            changing_service: None,
             host_auth_deadline: None,
             auth_failures: VecDeque::new(),
             host_reregister_attempted: false,
@@ -641,6 +649,8 @@ impl OpenMyDeskApp {
             self.end_if_remote_desktop_took_over(in_remote_desktop(), screen_available());
         }
         self.poll_take_over_setting();
+        #[cfg(windows)]
+        self.poll_service_setting();
         self.poll_server_check();
         let idle = self.host_session.is_none() && self.incoming_offer.is_none();
         if idle && self.host_client.is_some() {
@@ -902,15 +912,369 @@ fn share_sender(
     Box::new(move |message| media::send(&crypto, &outbound, &session, message))
 }
 
+#[cfg(windows)]
+fn run_service_helper() {
+    use std::io::Write as _;
+    let dir = std::path::PathBuf::from("C:\\ProgramData\\Open-MyDesk");
+    let _ = std::fs::create_dir_all(&dir);
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("helper.log"))
+        .ok();
+    let mut log = |line: String| {
+        if let Some(f) = file.as_mut() {
+            let _ = writeln!(
+                f,
+                "{} {}",
+                chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f"),
+                line
+            );
+        }
+    };
+    let mut session_id: u32 = 0;
+    unsafe {
+        use windows::Win32::System::{
+            RemoteDesktop::ProcessIdToSessionId,
+            Threading::GetCurrentProcessId,
+        };
+        let _ = ProcessIdToSessionId(GetCurrentProcessId(), &mut session_id);
+    }
+    log(format!(
+        "---- helper started: pid={}, session={}, user={}, desktop={}",
+        std::process::id(),
+        session_id,
+        current_user_name().unwrap_or_else(|| "<unknown>".into()),
+        current_desktop_name().unwrap_or_else(|| "<unknown>".into()),
+    ));
+
+    // Input server thread: listens on 127.0.0.1:21120, accepts the main app
+    // as a persistent client, injects each received InputAction via enigo on
+    // a thread that is permanently re-attached to the current input desktop.
+    let input_dir = dir.clone();
+    std::thread::spawn(move || serve_helper_inputs(input_dir));
+
+    // Capture loop: every 400 ms attach to the current input desktop and
+    // write a JPEG snapshot to winlogon-capture.jpg. The main app's host
+    // capture loop reads this file when its own BitBlt comes back blocked
+    // (user-side can't see Winlogon) and streams it to the mobile viewer.
+    // Format: [8-byte little-endian unix millis][JPEG bytes].
+    let snapshot = dir.join("winlogon-capture.jpg");
+    let mut last_log = std::time::Instant::now();
+    let mut heartbeat_desk = String::new();
+    loop {
+        let desk_name = match attach_current_thread_to_input_desktop() {
+            Ok(name) => name,
+            Err(e) => {
+                log(format!("attach failed: {e:#}"));
+                std::thread::sleep(std::time::Duration::from_millis(1000));
+                continue;
+            }
+        };
+        match capture_screen_as_jpeg(55) {
+            Ok((w, h, bytes)) => {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let mut out = Vec::with_capacity(8 + bytes.len());
+                out.extend_from_slice(&now_ms.to_le_bytes());
+                out.extend_from_slice(&bytes);
+                let tmp = snapshot.with_extension("jpg.tmp");
+                if std::fs::write(&tmp, &out).is_ok() {
+                    let _ = std::fs::rename(&tmp, &snapshot);
+                }
+                // Only log once every 10 s, or when the desktop changes.
+                if desk_name != heartbeat_desk || last_log.elapsed() >= std::time::Duration::from_secs(10) {
+                    log(format!(
+                        "capture ok desktop={desk_name} {w}x{h} size={}",
+                        bytes.len()
+                    ));
+                    heartbeat_desk = desk_name.clone();
+                    last_log = std::time::Instant::now();
+                }
+            }
+            Err(e) => log(format!("capture failed desktop={desk_name}: {e:#}")),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(400));
+    }
+}
+
+#[cfg(windows)]
+fn serve_helper_inputs(dir: std::path::PathBuf) {
+    use enigo::{Axis, Button, Coordinate, Direction, Enigo, Keyboard, Mouse, Settings};
+    use remotedesk::protocol::{InputAction, MouseButton};
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::net::TcpListener;
+
+    let log_path = dir.join("helper-input.log");
+    let log = |msg: String| {
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log_path) {
+            let _ = writeln!(
+                f,
+                "{} {}",
+                chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f"),
+                msg
+            );
+        }
+    };
+
+    // Bind once; keep accepting clients forever (the main app reconnects
+    // whenever its write fails, e.g. after the helper gets respawned on a
+    // session switch).
+    let listener = match TcpListener::bind(("127.0.0.1", 21120)) {
+        Ok(l) => l,
+        Err(e) => {
+            log(format!("bind 127.0.0.1:21120 failed: {e}"));
+            return;
+        }
+    };
+    log(format!("input server listening on 127.0.0.1:21120"));
+
+    loop {
+        let (stream, peer) = match listener.accept() {
+            Ok(x) => x,
+            Err(e) => {
+                log(format!("accept failed: {e}"));
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                continue;
+            }
+        };
+        log(format!("client connected: {peer}"));
+
+        // One Enigo per connection; its thread (this one) owns the current
+        // input desktop. Re-attaches on each inbound action in case the
+        // active input desktop changed since last call.
+        if let Err(error) = attach_current_thread_to_input_desktop() {
+            log(format!("initial input desktop attach failed: {error:#}"));
+            continue;
+        }
+        let mut enigo = match Enigo::new(&Settings::default()) {
+            Ok(e) => e,
+            Err(e) => {
+                log(format!("Enigo::new failed: {e}"));
+                continue;
+            }
+        };
+
+        let reader = BufReader::new(stream);
+        let mut reported_first_input = false;
+        let mut last_failure: Option<(&str, &str)> = None;
+        for line in reader.lines() {
+            let Ok(line) = line else { break };
+            let Ok(action) = serde_json::from_str::<InputAction>(&line) else {
+                continue;
+            };
+            if let Err(error) = attach_current_thread_to_input_desktop() {
+                log(format!("input desktop attach failed: {error:#}"));
+                continue;
+            }
+            // Record only the category, never the key, coordinates, or text.
+            let category = match &action {
+                InputAction::PointerMove { .. } => "pointer",
+                InputAction::MouseButton { .. } => "button",
+                InputAction::Scroll { .. } => "scroll",
+                InputAction::Text { .. } => "text",
+                InputAction::Key { .. } => "key",
+            };
+            let result = match action {
+                InputAction::PointerMove { x, y } => {
+                    enigo.move_mouse(x as i32, y as i32, Coordinate::Abs)
+                }
+                InputAction::MouseButton { button, pressed } => {
+                    let dir = if pressed { Direction::Press } else { Direction::Release };
+                    let b = match button {
+                        MouseButton::Left => Button::Left,
+                        MouseButton::Right => Button::Right,
+                        MouseButton::Middle => Button::Middle,
+                    };
+                    enigo.button(b, dir)
+                }
+                InputAction::Scroll { horizontal, vertical } => {
+                    let horizontal_result = if horizontal != 0 {
+                        enigo.scroll(horizontal, Axis::Horizontal)
+                    } else { Ok(()) };
+                    horizontal_result.and_then(|()| if vertical != 0 {
+                        enigo.scroll(-vertical, Axis::Vertical)
+                    } else { Ok(()) })
+                }
+                InputAction::Text { value } => {
+                    enigo.text(&value)
+                }
+                InputAction::Key { virtual_key, pressed } => {
+                    let dir = if pressed { Direction::Press } else { Direction::Release };
+                    let key = enigo::Key::Other(virtual_key as u32);
+                    enigo.key(key, dir)
+                }
+            };
+            if let Err(error) = result {
+                // Mapping errors can contain user data; static error classes cannot.
+                let reason = match error {
+                    enigo::InputError::Simulate(_) => "simulation failed",
+                    enigo::InputError::InvalidInput(_) => "invalid input",
+                    _ => "mapping failed",
+                };
+                if last_failure != Some((category, reason)) {
+                    log(format!("input injection failed: category={category}, reason={reason}"));
+                    last_failure = Some((category, reason));
+                }
+            } else if !reported_first_input {
+                // Do not record the event type or its contents: it may be a password.
+                log("first input injection succeeded".to_owned());
+                reported_first_input = true;
+            }
+        }
+        log(format!("client disconnected: {peer}"));
+    }
+}
+
+#[cfg(windows)]
+fn attach_current_thread_to_input_desktop() -> Result<String> {
+    use windows::Win32::{
+        Foundation::{GENERIC_WRITE, HANDLE},
+        System::StationsAndDesktops::{
+            CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, DESKTOP_CREATEWINDOW,
+            DESKTOP_READOBJECTS, DESKTOP_SWITCHDESKTOP, DESKTOP_WRITEOBJECTS,
+            GetUserObjectInformationW, OpenInputDesktop, SetThreadDesktop, UOI_NAME,
+        },
+    };
+    use anyhow::{Context, anyhow};
+    thread_local! {
+        // A desktop assigned to a thread must stay open until the next switch.
+        static ATTACHED: std::cell::RefCell<Option<(String, isize)>> = const { std::cell::RefCell::new(None) };
+    }
+    unsafe {
+        let access = DESKTOP_ACCESS_FLAGS(
+            DESKTOP_SWITCHDESKTOP.0
+                | DESKTOP_WRITEOBJECTS.0
+                | DESKTOP_READOBJECTS.0
+                | DESKTOP_CREATEWINDOW.0
+                | GENERIC_WRITE.0,
+        );
+        let desktop = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), true, access)
+            .context("OpenInputDesktop failed")?;
+        let mut buf = [0u16; 64];
+        let mut needed = 0u32;
+        let name_ok = GetUserObjectInformationW(
+            HANDLE(desktop.0),
+            UOI_NAME,
+            Some(buf.as_mut_ptr().cast()),
+            (buf.len() * 2) as u32,
+            Some(&mut needed),
+        );
+        let len = buf.iter().position(|c| *c == 0).unwrap_or(0);
+        let name = String::from_utf16_lossy(&buf[..len]);
+        if name_ok.is_err() || name.is_empty() {
+            let _ = CloseDesktop(desktop);
+            return Err(anyhow!("GetUserObjectInformation failed"));
+        }
+        if ATTACHED.with(|state| state.borrow().as_ref().is_some_and(|(old, _)| old == &name)) {
+            let _ = CloseDesktop(desktop);
+            return Ok(name);
+        }
+        if let Err(error) = SetThreadDesktop(desktop) {
+            let _ = CloseDesktop(desktop);
+            return Err(error).context("SetThreadDesktop failed");
+        }
+        let old = ATTACHED.with(|state| state.replace(Some((name.clone(), desktop.0 as isize))));
+        if let Some((_, handle)) = old {
+            let _ = CloseDesktop(windows::Win32::System::StationsAndDesktops::HDESK(handle as *mut _));
+        }
+        Ok(name)
+    }
+}
+
+#[cfg(windows)]
+fn capture_screen_as_jpeg(quality: u8) -> Result<(u32, u32, Vec<u8>)> {
+    use anyhow::{Context, anyhow};
+    use screenshots::Screen;
+    let screen = Screen::all()
+        .map_err(|e| anyhow!("{e}"))?
+        .into_iter()
+        .next()
+        .context("no screen")?;
+    let captured = screen.capture().map_err(|e| anyhow!("capture: {e}"))?;
+    let (w, h) = captured.dimensions();
+    let img = image::RgbaImage::from_raw(w, h, captured.into_raw())
+        .context("invalid frame")?;
+    let scale = (1920.0 / w as f64).min(1200.0 / h as f64).min(1.0);
+    let tw = (w as f64 * scale).round().max(1.0) as u32;
+    let th = (h as f64 * scale).round().max(1.0) as u32;
+    let thumb = image::DynamicImage::ImageRgba8(image::imageops::thumbnail(&img, tw, th)).to_rgb8();
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
+        .encode(&thumb, tw, th, image::ExtendedColorType::Rgb8)
+        .map_err(|e| anyhow!("jpeg: {e}"))?;
+    Ok((tw, th, out))
+}
+
+#[cfg(windows)]
+fn current_user_name() -> Option<String> {
+    use windows::Win32::System::WindowsProgramming::GetUserNameW;
+    let mut buf = [0u16; 256];
+    let mut size = buf.len() as u32;
+    unsafe { GetUserNameW(Some(windows::core::PWSTR(buf.as_mut_ptr())), &mut size).ok()? };
+    let len = (size as usize).saturating_sub(1);
+    Some(String::from_utf16_lossy(&buf[..len]))
+}
+
+#[cfg(windows)]
+fn current_desktop_name() -> Option<String> {
+    use windows::Win32::{
+        Foundation::HANDLE,
+        System::StationsAndDesktops::{
+            DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS, GetUserObjectInformationW,
+            OpenInputDesktop, UOI_NAME,
+        },
+    };
+    unsafe {
+        let desktop = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS)
+            .ok()?;
+        let mut buf = [0u16; 64];
+        let mut needed = 0u32;
+        let ok = GetUserObjectInformationW(
+            HANDLE(desktop.0),
+            UOI_NAME,
+            Some(buf.as_mut_ptr().cast()),
+            (buf.len() * 2) as u32,
+            Some(&mut needed),
+        );
+        let _ = windows::Win32::System::StationsAndDesktops::CloseDesktop(desktop);
+        ok.ok()?;
+        let len = buf.iter().position(|c| *c == 0).unwrap_or(0);
+        Some(String::from_utf16_lossy(&buf[..len]))
+    }
+}
+
 fn main() -> eframe::Result {
     let background = std::env::args().any(|argument| argument == session::BACKGROUND);
-    let instance =
+    #[cfg(windows)]
+    let helper = std::env::args().any(|argument| argument == remotedesk::service::HELPER_ARG);
+    #[cfg(not(windows))]
+    let helper = false;
+
+    // Service-helper mode (RustDesk-style): we were spawned by
+    // open-mydesk-service as SYSTEM with winlogon.exe's token. We can reach
+    // every desktop in this session. For this iteration we just announce
+    // ourselves to C:\ProgramData\Open-MyDesk\helper.log and sleep forever,
+    // so the user can confirm the SYSTEM-in-session plumbing works before we
+    // wire this process into the full host pipeline.
+    #[cfg(windows)]
+    if helper {
+        run_service_helper();
+        return Ok(());
+    }
+
+    let instance = if helper {
+        None
+    } else {
         match AppConfig::data_dir().and_then(|data| session::Instance::claim(&data, background)) {
             Ok(Some(instance)) => Some(instance),
             // It runs already and shows its window now.
             Ok(None) => return Ok(()),
             Err(_) => None,
-        };
+        }
+    };
     let image = image::load_from_memory(include_bytes!("../../assets/open-mydesk-app-icon.png"))
         .expect("embedded application icon")
         .into_rgba8();
@@ -975,6 +1339,16 @@ fn main() -> eframe::Result {
                 can_take_over.store(session::can_take_over(), Ordering::Relaxed);
                 known.store(true, Ordering::Relaxed);
             });
+            #[cfg(windows)]
+            {
+                let service_installed = app.service_installed.clone();
+                let service_known = app.service_known.clone();
+                thread::spawn(move || {
+                    service_installed
+                        .store(remotedesk::service::is_installed(), Ordering::Relaxed);
+                    service_known.store(true, Ordering::Relaxed);
+                });
+            }
             Ok(Box::new(app))
         }),
     )

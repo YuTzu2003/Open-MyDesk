@@ -762,6 +762,49 @@ impl OpenMyDeskApp {
         });
     }
 
+    #[cfg(windows)]
+    pub(crate) fn change_service(&mut self, enabled: bool) {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        self.changing_service = Some(receiver);
+        let ctx = self.ctx.clone();
+        thread::spawn(move || {
+            let result = remotedesk::service::request_install(enabled);
+            let _ = sender.send(result.map_err(|error| format!("{error:#}")));
+            ctx.request_repaint();
+        });
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn poll_service_setting(&mut self) {
+        let Some(receiver) = &self.changing_service else {
+            return;
+        };
+        self.notice = match receiver.try_recv() {
+            Err(TryRecvError::Empty) => return,
+            Ok(Ok(())) => {
+                let enabled = remotedesk::service::is_installed();
+                self.service_installed.store(enabled, Ordering::Relaxed);
+                self.service_known.store(true, Ordering::Relaxed);
+                if enabled {
+                    if remotedesk::service::is_running() {
+                        "鎖定畫面背景服務已安裝並啟動".to_owned()
+                    } else {
+                        "鎖定畫面背景服務已安裝，但尚未執行；請檢查服務狀態".to_owned()
+                    }
+                } else {
+                    "鎖定畫面遠端控制已停用，背景服務已移除".to_owned()
+                }
+            }
+            Ok(Err(error)) => {
+                self.service_installed.store(remotedesk::service::is_installed(), Ordering::Relaxed);
+                self.service_known.store(true, Ordering::Relaxed);
+                format!("無法變更設定：{error}")
+            }
+            Err(TryRecvError::Disconnected) => "無法變更設定".to_owned(),
+        };
+        self.changing_service = None;
+    }
+
     /// On by default, but Windows wants to be asked. Only once, and only while
     /// someone is looking.
     pub(crate) fn ask_to_take_over(&mut self) {
