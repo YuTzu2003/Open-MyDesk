@@ -94,7 +94,9 @@ impl WaylandInput {
     }
 
     pub fn move_mouse(&self, x: i32, y: i32) {
-        let _ = self.commands.try_send(InputCommand::Move(x, y));
+        // Preserve the final position before a button event even when the
+        // worker is busy. Consecutive moves are coalesced by the worker.
+        let _ = self.commands.send(InputCommand::Move(x, y));
     }
 
     /// `button`: 1 left, 2 right, 3 middle. `pressed`: true=down, false=up.
@@ -158,8 +160,18 @@ fn run_input(command: InputCommand, has_wtype: bool) {
                 &format!("{keycode}:{}", u8::from(pressed)),
             ])
             .status(),
-        InputCommand::Text(value) if has_wtype => Command::new("wtype").arg(value).status(),
         InputCommand::Text(value) => {
+            // Some compositors install wtype but do not expose its virtual
+            // keyboard protocol. Fall back when execution fails as well.
+            if has_wtype
+                && Command::new("wtype")
+                    .arg("--")
+                    .arg(&value)
+                    .status()
+                    .is_ok_and(|status| status.success())
+            {
+                return;
+            }
             if let Ok(mut child) = Command::new("ydotool")
                 .args(["type", "--file", "-"])
                 .stdin(Stdio::piped())

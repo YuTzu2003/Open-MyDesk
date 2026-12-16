@@ -62,7 +62,11 @@ Desktop.ini
 
 # iOS build artefacts (rebuild with ios/build-mobile-core.sh)
 ios/OpenMyDeskCore.xcframework/
+ios/ios/OpenMyDeskCore.xcframework/
+ios/__MACOSX/
 ios/**/xcuserdata/
 ios/**/xcshareddata/WorkspaceSettings.xcsettings
 feature-system-test-working/
 .claude
+ios/
+*.ignore

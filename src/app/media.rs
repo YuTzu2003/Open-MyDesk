@@ -395,6 +395,13 @@ impl HostMedia {
                 continue;
             }
             let Some(active) = &mut encoder else {
+                if reported {
+                    // Lock screen or UAC: BitBlt would return an all-black
+                    // frame. Let the blocked overlay stand on its own.
+                    self.tell(&outbound, session, "對方電腦停在鎖定畫面或系統管理員確認視窗");
+                    thread::sleep(Duration::from_millis(200));
+                    continue;
+                }
                 let sent = match self.send_jpeg(session, &outbound, &mut jpeg) {
                     Ok(()) => true,
                     Err(error) => {
