@@ -70,3 +70,5 @@ feature-system-test-working/
 .claude
 ios/
 *.ignore
+node_modules/
+.wrangler/

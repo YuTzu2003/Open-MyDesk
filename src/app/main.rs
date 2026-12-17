@@ -954,7 +954,7 @@ fn run_service_helper() {
     let input_dir = dir.clone();
     std::thread::spawn(move || serve_helper_inputs(input_dir));
 
-    // Capture loop: every 400 ms attach to the current input desktop and
+    // Capture loop: attach to the current input desktop and
     // write a JPEG snapshot to winlogon-capture.jpg. The main app's host
     // capture loop reads this file when its own BitBlt comes back blocked
     // (user-side can't see Winlogon) and streams it to the mobile viewer.
@@ -963,6 +963,7 @@ fn run_service_helper() {
     let mut last_log = std::time::Instant::now();
     let mut heartbeat_desk = String::new();
     loop {
+        let frame_started = std::time::Instant::now();
         let desk_name = match attach_current_thread_to_input_desktop() {
             Ok(name) => name,
             Err(e) => {
@@ -996,7 +997,9 @@ fn run_service_helper() {
             }
             Err(e) => log(format!("capture failed desktop={desk_name}: {e:#}")),
         }
-        std::thread::sleep(std::time::Duration::from_millis(400));
+        // Include capture and JPEG encoding time in the frame interval. This
+        // reduces the delay before a password field shows typed characters.
+        std::thread::sleep(std::time::Duration::from_millis(200).saturating_sub(frame_started.elapsed()));
     }
 }
 

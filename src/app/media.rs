@@ -392,7 +392,7 @@ impl HostMedia {
                 } else {
                     self.tell(&outbound, session, "對方電腦停在鎖定畫面或系統管理員確認視窗");
                 }
-                thread::sleep(Duration::from_millis(100));
+                thread::sleep(Duration::from_millis(30));
                 continue;
             }
             let plain = lock(&self.plain).as_ref() == Some(session);
@@ -571,7 +571,7 @@ impl HostMedia {
 }
 
 /// Max age of the helper's snapshot that still counts as "live". The helper
-/// writes every ~400 ms; give it ample slack.
+/// writes approximately every 200 ms; give it ample slack.
 #[cfg(windows)]
 const HELPER_FRAME_MAX_AGE: Duration = Duration::from_secs(3);
 

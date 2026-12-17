@@ -1,19 +1,9 @@
-// Open-MyDesk coordination service for Cloudflare Workers.
-//
-// Speaks the same WebSocket protocol as src/relay.rs (keep both in step with
-// src/protocol.rs). It registers device IDs, passes on connection requests and
-// swaps network addresses. Screens and input never come here: binary messages
-// are refused. Connection history is not stored.
-//
-// Only whoever knows the whole address can use it: wss://HOST/ACCESS_KEY, to
-// which the app adds /ws. scripts/deploy-signaling.ps1 makes the key.
 import { DurableObject } from "cloudflare:workers";
 
 const PROTOCOL_VERSION = 3;
 const MAX_MESSAGE = 32 * 1024;
 const MAX_ADDRESSES = 8;
 const PENDING_MS = 60_000;
-// Clients ping every 10 seconds.
 const STALE_MS = 45_000;
 
 export default {
