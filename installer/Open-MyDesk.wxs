@@ -17,7 +17,7 @@
   <Package
       Name="Open-MyDesk"
       Manufacturer="Open-MyDesk"
-      Version="2.0.0"
+      Version="$(var.ProductVersion)"
       UpgradeCode="7C1D5E8A-2B3F-4A6D-9E1C-5F7A8B9C0D1E"
       Scope="perMachine">
 
@@ -41,6 +41,19 @@
                 Name="Open-MyDesk-Server.exe"
                 Source="target\release\open-mydesk-server.exe"
                 KeyPath="yes" />
+        </Component>
+        <Component Id="ServiceExe" Bitness="always64">
+          <File Id="ServiceExeFile"
+                Name="Open-MyDesk-Service.exe"
+                Source="target\release\open-mydesk-service.exe"
+                KeyPath="yes" />
+          <ServiceInstall Id="InstallRemoteService" Name="OpenMyDeskService"
+                          DisplayName="Open-MyDesk Remote Service"
+                          Description="Supports remote access to the Windows lock screen."
+                          Type="ownProcess" Start="auto" ErrorControl="normal"
+                          Account="LocalSystem" Arguments="--run-as-service" />
+          <ServiceControl Id="ControlRemoteService" Name="OpenMyDeskService"
+                          Start="install" Stop="both" Remove="both" Wait="yes" />
         </Component>
         <Component Id="Docs" Bitness="always64">
           <File Id="README.md" Source="README.md" KeyPath="yes" />
@@ -82,6 +95,7 @@
     <Feature Id="Main" Title="Open-MyDesk" Level="1">
       <ComponentRef Id="MainExe" />
       <ComponentRef Id="ServerExe" />
+      <ComponentRef Id="ServiceExe" />
       <ComponentRef Id="Docs" />
       <ComponentRef Id="Shortcuts" />
     </Feature>

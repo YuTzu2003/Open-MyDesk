@@ -1,17 +1,4 @@
-﻿<#
-    把連線伺服器部署到你自己的 Cloudflare 帳號（免費方案即可），並產生一個網址。
-    把網址填到軟體的「設定 → 連線 → 伺服器網址」，兩台電腦填同一個。
-
-    網址裡含有隨機金鑰，只有拿到完整網址的人才能使用，請勿公開。
-    它只存在你電腦上的 server-url.txt，不會上傳到 GitHub，也不會放進 exe。
-
-    在專案根目錄執行，第一次會開啟瀏覽器請你登入 Cloudflare：
-        .\scripts\deploy-signaling.ps1
-
-    網址外流時更換金鑰，舊網址會立即失效：
-        .\scripts\deploy-signaling.ps1 -NewKey
-#>
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param([switch]$NewKey)
 
 $ErrorActionPreference = "Stop"

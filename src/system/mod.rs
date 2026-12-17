@@ -15,6 +15,8 @@ pub mod keyboard;
 pub mod keycodes;
 #[cfg_attr(unix, path = "unix/session.rs")]
 pub mod session;
+#[cfg(windows)]
+pub mod service;
 pub mod specs;
 pub mod wallpaper;
 

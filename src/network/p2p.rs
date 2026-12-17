@@ -119,6 +119,8 @@ async fn local_addresses(port: u16) -> Vec<SocketAddr> {
             ips.extend(probe.local_addr().map(|a| a.ip()));
         }
     }
+    #[cfg(target_os = "linux")]
+    ips.extend(linux_interface_addresses());
     // Windows resolves its own name to the address of every network adapter.
     if let Ok(name) = std::env::var("COMPUTERNAME") {
         if let Ok(Ok(found)) = tokio::time::timeout(
@@ -138,6 +140,41 @@ async fn local_addresses(port: u16) -> Vec<SocketAddr> {
         if usable && !addresses.contains(&address) {
             addresses.push(address);
         }
+    }
+    // Retain the default route first, then prefer tailnet addresses over
+    // container or virtual adapters when the candidate list is truncated.
+    if addresses.len() > 1 {
+        addresses[1..].sort_by_key(|address| !is_tailnet_address(address.ip()));
+    }
+    addresses
+}
+
+fn is_tailnet_address(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V4(v4) if v4.octets()[0] == 100 && (64..=127).contains(&v4.octets()[1]))
+}
+
+/// Include VPN and other non-default interfaces, which may be the only route
+/// shared with the peer. getifaddrs returns a snapshot owned by libc.
+#[cfg(target_os = "linux")]
+fn linux_interface_addresses() -> Vec<IpAddr> {
+    let mut addresses = Vec::new();
+    unsafe {
+        let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+        if libc::getifaddrs(&mut head) != 0 {
+            return addresses;
+        }
+        let mut current = head;
+        while let Some(interface) = current.as_ref() {
+            if interface.ifa_flags & libc::IFF_UP as u32 != 0
+                && let Some(address) = interface.ifa_addr.as_ref()
+                && address.sa_family as i32 == libc::AF_INET
+            {
+                let address = &*(interface.ifa_addr as *const libc::sockaddr_in);
+                addresses.push(IpAddr::V4(Ipv4Addr::from(address.sin_addr.s_addr.to_ne_bytes())));
+            }
+            current = interface.ifa_next;
+        }
+        libc::freeifaddrs(head);
     }
     addresses
 }
@@ -442,6 +479,16 @@ mod tests {
         crypto::SecureChannel,
         protocol::{SecurePayload, encode_relay_frame, split_relay_frame},
     };
+
+    #[test]
+    fn tailnet_candidates_cover_only_the_shared_address_range() {
+        for address in ["100.64.0.1", "100.127.255.254"] {
+            assert!(is_tailnet_address(address.parse().unwrap()));
+        }
+        for address in ["100.63.255.255", "100.128.0.1", "192.168.1.1", "::1"] {
+            assert!(!is_tailnet_address(address.parse().unwrap()));
+        }
+    }
 
     async fn next(events: &mut mpsc::Receiver<Event>) -> EventKind {
         tokio::time::timeout(Duration::from_secs(12), events.recv())

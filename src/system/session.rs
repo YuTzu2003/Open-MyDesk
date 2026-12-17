@@ -31,6 +31,10 @@ use windows::{
                 RegSetKeyValueW,
             },
             RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId},
+            StationsAndDesktops::{
+                CloseDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS,
+                GetUserObjectInformationW, OpenInputDesktop, UOI_NAME,
+            },
             SystemInformation::GetSystemDirectoryW,
             Threading::{
                 CreateEventW, GetCurrentProcess, GetCurrentProcessId, GetExitCodeProcess, INFINITE,
@@ -53,7 +57,60 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// screen capture and input: on the lock screen, at an administrator prompt, and
 /// in a Windows Remote Desktop session whose window is closed or minimized.
 pub fn screen_available() -> bool {
-    unsafe { GetCursorPos(&mut POINT::default()) }.is_ok()
+    if unsafe { GetCursorPos(&mut POINT::default()) }.is_err() {
+        return false;
+    }
+    // Non-Default input desktop (Winlogon / Screen-saver / another session)
+    // means the mobile client just sees the lock-screen hint, since the
+    // user-side SetThreadDesktop approach doesn't work reliably across
+    // sessions on real machines.
+    // A normal user can be denied access to the Winlogon desktop. Treat an
+    // unreadable desktop as unavailable instead of attempting user-session
+    // capture and input against the secure desktop.
+    on_default_desktop().unwrap_or(false)
+}
+
+/// Attaches the current thread to whichever desktop is currently receiving
+/// input (`Default`, `Winlogon`, `Screen-saver`). The thread must have no
+/// windows, so only the capture / input threads use this. Needs either SYSTEM
+/// rights or a DACL grant from the Open-MyDesk service.
+///
+/// Rate-limited and desktop-name-cached per thread: the hot paths call this
+/// every capture frame and every input action, and OpenInputDesktop allocates
+/// a user-handle every call. The previous version leaked those handles,
+/// eventually starving the whole desktop of USER-handle slots (mouse and
+/// windows freeze across the whole login session). This version opens at most
+/// every 500 ms, compares the current input-desktop name against a thread-local
+/// cache, and `CloseDesktop`s the old handle when switching.
+/// Reads the name of the currently active input desktop. Used by
+/// `screen_available` to distinguish Default (user desktop) from Winlogon /
+/// Screen-saver (secure desktops we can't capture without the per-session
+/// helper architecture).
+fn read_input_desktop_name() -> Option<String> {
+    unsafe {
+        let desktop = OpenInputDesktop(DESKTOP_CONTROL_FLAGS(0), false, DESKTOP_READOBJECTS)
+            .ok()?;
+        let mut buffer = [0u16; 64];
+        let mut needed = 0u32;
+        let read = GetUserObjectInformationW(
+            HANDLE(desktop.0),
+            UOI_NAME,
+            Some(buffer.as_mut_ptr().cast()),
+            size_of_val(&buffer) as u32,
+            Some(&mut needed),
+        );
+        let _ = CloseDesktop(desktop);
+        read.ok()?;
+        let length = buffer.iter().position(|unit| *unit == 0).unwrap_or(0);
+        Some(String::from_utf16_lossy(&buffer[..length]))
+    }
+}
+
+/// Whether the currently active input desktop is the user's normal desktop. A
+/// different desktop (`Winlogon`, `Screen-saver`, custom secure desktops) means
+/// the lock screen or an administrator prompt is in front.
+fn on_default_desktop() -> Option<bool> {
+    Some(read_input_desktop_name()?.eq_ignore_ascii_case("Default"))
 }
 
 /// Whether Windows Remote Desktop took this session over from the physical

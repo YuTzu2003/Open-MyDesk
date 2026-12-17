@@ -1,5 +1,7 @@
 //! The settings.
 use super::*;
+#[cfg(windows)]
+use std::sync::atomic::Ordering;
 
 impl OpenMyDeskApp {
     pub(crate) fn draw_settings(&mut self, ui: &mut Ui) {
@@ -123,6 +125,39 @@ impl OpenMyDeskApp {
                     },
                 );
             });
+        }
+        #[cfg(windows)]
+        if self.service_known.load(Ordering::Relaxed) {
+            let installed = self.service_installed.load(Ordering::Relaxed);
+            let waiting = self.changing_service.is_some();
+            row(
+                ui,
+                tr(en, "鎖定畫面遠端控制", "Lock-screen remote control"),
+                |ui| {
+                    let label = if installed {
+                        tr(en, "停用", "Disable")
+                    } else {
+                        tr(en, "啟用（需管理員）", "Enable (admin)")
+                    };
+                    if ui.add_enabled(!waiting, secondary(label, 160.0)).clicked() {
+                        self.change_service(!installed);
+                    }
+                    let hint = if installed {
+                        tr(
+                            en,
+                            "服務已安裝；若手機仍顯示鎖定提示，請檢查服務是否執行。",
+                            "Service installed; if the viewer reports a locked screen, check that the service is running.",
+                        )
+                    } else {
+                        tr(
+                            en,
+                            "啟用後背景服務會在 Windows 鎖定畫面或 UAC 時接手擷取與輸入，像 AnyDesk 一樣。",
+                            "Enables a background service that keeps capture/input working on the Windows lock screen and UAC prompts.",
+                        )
+                    };
+                    ui.add(egui::Label::new(RichText::new(hint).color(MUTED)).truncate());
+                },
+            );
         }
         row(ui, tr(en, "疑難排解", "Diagnostics"), |ui| {
             if ui.add(secondary(tr(en, "匯出診斷檔", "Export diagnostics"), 150.0)).clicked() {

@@ -1,14 +1,3 @@
-<#
-    Build Windows release packages.
-
-    Standalone EXE (default): .\scripts\build-windows.ps1
-    MSI installer:            .\scripts\build-windows.ps1 -Package msi
-    Both packages:            .\scripts\build-windows.ps1 -Package all
-
-    MSI prerequisite (once per machine):
-        dotnet tool install --global wix --version 5.0.2
-        wix extension add -g WixToolset.UI.wixext
-#>
 [CmdletBinding()]
 param(
     [ValidateSet("exe", "msi", "all")]
@@ -39,7 +28,7 @@ if ($Package -in @("msi", "all")) {
     $outputDir = Join-Path $root "dist\Installers\Windows"
     New-Item -ItemType Directory -Force -Path $outputDir | Out-Null
     $msi = Join-Path $outputDir "Open-MyDesk-$Version.msi"
-    wix build (Join-Path $root "installer\Open-MyDesk.wxs") -arch x64 -o $msi
+    wix build (Join-Path $root "installer\Open-MyDesk.wxs") -d "ProductVersion=$Version" -arch x64 -o $msi
     if ($LASTEXITCODE -ne 0) { throw "wix build failed" }
     Write-Host "==> MSI installer: $msi" -ForegroundColor Green
 }
