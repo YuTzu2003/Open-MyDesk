@@ -116,6 +116,7 @@ pub struct ScreenEncoder {
     output: IDXGIOutput1,
     duplication: Option<IDXGIOutputDuplication>,
     privacy: bool,
+    privacy_screen: Option<Screen>,
     converter: Converter,
     encoder: Encoder,
     refine_left: u32,
@@ -145,6 +146,13 @@ impl ScreenEncoder {
         let format = VideoFormat::choose(desktop, settings);
         let converter = Converter::new(&device, &context, desktop, format)?;
         let encoder = Encoder::new(&adapter, &device, &context, format, avoid)?;
+        let privacy_screen = if privacy {
+            let screens = Screen::all().map_err(|error| anyhow::anyhow!("{error}"))?;
+            Some(*screens.iter().find(|screen| screen.display_info.is_primary)
+                .or_else(|| screens.first()).context("No primary display")?)
+        } else {
+            None
+        };
         let mut this = Self {
             settings,
             format,
@@ -155,6 +163,7 @@ impl ScreenEncoder {
             output,
             duplication: None,
             privacy,
+            privacy_screen,
             converter,
             encoder,
             refine_left: 0,
@@ -286,12 +295,7 @@ impl ScreenEncoder {
     }
 
     fn acquire_privacy(&mut self, capture: &mut Capture) -> Result<bool> {
-        let screens = Screen::all().map_err(|error| anyhow::anyhow!("{error}"))?;
-        let screen = screens
-            .iter()
-            .find(|screen| screen.display_info.is_primary)
-            .or_else(|| screens.first())
-            .context("No primary display")?;
+        let screen = self.privacy_screen.as_ref().context("No primary display")?;
         let image = screen.capture().map_err(|error| anyhow::anyhow!("{error}"))?;
         ensure!(
             image.dimensions() == self.desktop,
