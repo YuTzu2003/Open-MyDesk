@@ -17,6 +17,10 @@ pub fn in_remote_desktop() -> bool {
     false
 }
 
+pub fn remote_desktop_disconnected() -> bool {
+    false
+}
+
 /// Best-effort screen lock on macOS and Linux.
 pub fn lock_workstation() -> Result<()> {
     #[cfg(target_os = "macos")]

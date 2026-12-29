@@ -168,6 +168,17 @@ pub enum SecurePayload {
     LockScreen,
     /// Ask the host to lock its screen when this session ends (requires control).
     SetLockOnDisconnect(bool),
+    /// Toggle the physical-screen curtain for this control session.
+    SetPrivacyMode(bool),
+    /// The host's actual curtain state after a request or a local exit.
+    PrivacyModeStatus {
+        enabled: bool,
+        failed: bool,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    /// Someone at the host removed the privacy wallpaper to use the machine.
+    PrivacyReleasedLocally,
 }
 
 #[derive(Debug, Copy, Clone, Serialize, Deserialize)]

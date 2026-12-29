@@ -160,6 +160,9 @@ pub struct HostMedia {
     /// Which of the capture threads counts, and when it last did something.
     capture_turn: AtomicU64,
     capture_beat: Mutex<Instant>,
+    /// Selects the capture source that can see through the physical wallpaper.
+    #[cfg(windows)]
+    pub(crate) privacy_session: Mutex<Option<String>>,
     /// The session that gets plain pictures, as video does not work for it.
     plain: Mutex<Option<String>>,
     jpeg_acknowledged: Mutex<Option<Instant>>,
@@ -192,6 +195,8 @@ impl HostMedia {
             shutdown: AtomicBool::new(false),
             capture_turn: AtomicU64::new(0),
             capture_beat: Mutex::new(Instant::now()),
+            #[cfg(windows)]
+            privacy_session: Mutex::new(None),
             plain: Mutex::default(),
             jpeg_acknowledged: Mutex::default(),
             problem: Mutex::new("對方沒有使用影片".to_owned()),
@@ -333,6 +338,7 @@ impl HostMedia {
         let mut checked = Instant::now();
         let mut sequence = 0u32;
         let mut reported = false;
+        let mut secure_desktop = false;
         let mut jpeg = JpegStream::new(self.jpeg_quality.max(75));
         while !self.shutdown.load(Ordering::Relaxed) {
             if self.capture_turn.load(Ordering::Relaxed) != turn {
@@ -351,6 +357,7 @@ impl HostMedia {
                 encoder = None;
                 retry_at = Instant::now();
                 reported = false;
+                secure_desktop = false;
                 jpeg = JpegStream::new(self.jpeg_quality.max(75));
                 *lock(&self.jpeg_acknowledged) = None;
                 *lock(&self.flow) = Flow::new();
@@ -361,24 +368,45 @@ impl HostMedia {
                 continue;
             };
             let settings = *lock(&self.settings);
-            let secure_desktop = !screen_available();
+            let now_secure = !screen_available();
+            if now_secure != secure_desktop {
+                secure_desktop = now_secure;
+                // Neither desktop should wait for an acknowledgement from
+                // the previous one before sending its first picture.
+                jpeg = JpegStream::new(self.jpeg_quality.max(75));
+                retry_at = Instant::now();
+            }
             if checked.elapsed() > Duration::from_millis(500) {
                 checked = Instant::now();
-                // If the service-helper is streaming Winlogon captures to
-                // C:\ProgramData\Open-MyDesk\winlogon-capture.jpg, treat
-                // "blocked" as NOT blocked — the viewer will see the helper's
-                // frame via the branch below.
-                let raw_blocked = secure_desktop;
-                let has_helper_frame = raw_blocked && helper_frame_fresh();
-                let blocked = raw_blocked && !has_helper_frame;
-                if blocked != reported {
-                    reported = blocked;
-                    let message = blocked_message(blocked);
-                    send(&self.crypto, &outbound, session, &message);
-                }
                 if encoder.as_ref().is_some_and(|e| e.outdated(settings)) {
                     encoder = None;
                 }
+            }
+            // Stop the normal encoder as soon as the input desktop changes.
+            // It may continue returning stale frames after Windows is locked.
+            // Handle the helper before trying to recreate that encoder.
+            if secure_desktop {
+                encoder = None;
+                if jpeg.due(*lock(&self.jpeg_acknowledged))
+                    && let Some((width, height, bytes)) = read_helper_frame()
+                {
+                    self.send_jpeg_frame(session, &outbound, &mut jpeg, width, height, bytes);
+                }
+                let blocked = jpeg.last.is_empty() || !helper_frame_fresh();
+                if blocked != reported {
+                    reported = blocked;
+                    send(&self.crypto, &outbound, session, &blocked_message(blocked));
+                }
+                if blocked {
+                    self.tell(&outbound, session, "對方電腦停在鎖定畫面或系統管理員確認視窗");
+                } else {
+                    self.tell(&outbound, session, "Windows 安全桌面");
+                }
+                thread::sleep(Duration::from_millis(30));
+                continue;
+            }
+            if std::mem::take(&mut reported) {
+                send(&self.crypto, &outbound, session, &blocked_message(false));
             }
             // Stop the normal encoder as soon as the input desktop changes.
             // It may continue returning stale frames after Windows is locked.
@@ -396,14 +424,32 @@ impl HostMedia {
                 continue;
             }
             let plain = lock(&self.plain).as_ref() == Some(session);
+            #[cfg(windows)]
+            let privacy = lock(&self.privacy_session).as_ref() == Some(session);
+            #[cfg(not(windows))]
+            let privacy = false;
             let wants_video = cfg!(any(windows, target_os = "macos", target_os = "linux"))
                 && !plain
                 && lock(&self.video).as_deref() == Some(session);
+            #[cfg(windows)]
+            if encoder.as_ref().is_some_and(|encoder| encoder.is_privacy() != privacy) {
+                encoder = None;
+                retry_at = Instant::now();
+                self.keyframe.store(true, Ordering::Relaxed);
+            }
             if !wants_video {
                 encoder = None;
             }
             if encoder.is_none() && wants_video && Instant::now() >= retry_at {
-                match ScreenEncoder::new(settings, &avoid) {
+                #[cfg(windows)]
+                let opened = if privacy {
+                    ScreenEncoder::new_privacy(settings, &avoid)
+                } else {
+                    ScreenEncoder::new(settings, &avoid)
+                };
+                #[cfg(not(windows))]
+                let opened = ScreenEncoder::new(settings, &avoid);
+                match opened {
                     Ok(new) => {
                         tracing::info!(encoder = new.encoder_name(), format = ?new.format());
                         let mut flow = lock(&self.flow);
@@ -422,14 +468,6 @@ impl HostMedia {
                 continue;
             }
             let Some(active) = &mut encoder else {
-                // Secure desktop with no helper serving frames: just send the
-                // overlay hint until the helper comes online or the screen
-                // unlocks.
-                if reported {
-                    self.tell(&outbound, session, "對方電腦停在鎖定畫面或系統管理員確認視窗");
-                    thread::sleep(Duration::from_millis(200));
-                    continue;
-                }
                 let sent = match self.send_jpeg(session, &outbound, &mut jpeg) {
                     Ok(()) => true,
                     Err(error) => {
@@ -438,7 +476,9 @@ impl HostMedia {
                     }
                 };
                 let problem = lock(&self.problem).clone();
-                let mode = if sent {
+                let mode = if privacy {
+                    "隱私模式"
+                } else if sent {
                     "相容模式"
                 } else {
                     "無法擷取桌面"
@@ -486,6 +526,10 @@ impl HostMedia {
                     continue;
                 }
             };
+            // The host may have locked Windows while capture was encoding.
+            if lock(&self.session).as_deref() != Some(session) {
+                continue;
+            }
             if let Some(shape) = &capture.shape {
                 send(
                     &self.crypto,
@@ -524,9 +568,26 @@ impl HostMedia {
             thread::sleep(Duration::from_millis(250));
             error
         })?;
-        if stream.last == jpeg {
-            thread::sleep(Duration::from_millis(60));
+        if lock(&self.session).as_deref() != Some(session) {
             return Ok(());
+        }
+        if !self.send_jpeg_frame(session, outbound, stream, width, height, jpeg) {
+            thread::sleep(Duration::from_millis(60));
+        }
+        Ok(())
+    }
+
+    fn send_jpeg_frame(
+        &self,
+        session: &str,
+        outbound: &UnboundedSender<Outbound>,
+        stream: &mut JpegStream,
+        width: u32,
+        height: u32,
+        jpeg: Vec<u8>,
+    ) -> bool {
+        if stream.last == jpeg {
+            return false;
         }
         let payload = SecurePayload::Frame {
             width,
@@ -536,7 +597,7 @@ impl HostMedia {
         stream.last = jpeg;
         stream.sent = Some(Instant::now());
         send_payload(&self.crypto, outbound, session, &payload);
-        Ok(())
+        true
     }
 
     /// Streams a JPEG captured by the SYSTEM service-helper (which can see
@@ -568,6 +629,117 @@ impl HostMedia {
         send_payload(&self.crypto, outbound, session, &payload);
         Ok(())
     }
+}
+
+/// Max age of the helper's snapshot that still counts as "live". The helper
+/// writes approximately every 200 ms; give it ample slack.
+#[cfg(windows)]
+const HELPER_FRAME_MAX_AGE: Duration = Duration::from_secs(3);
+
+#[cfg(windows)]
+fn helper_frame_path() -> std::path::PathBuf {
+    std::path::PathBuf::from("C:\\ProgramData\\Open-MyDesk\\winlogon-capture.jpg")
+}
+
+/// Returns true if the helper's snapshot exists and was written within the
+/// `HELPER_FRAME_MAX_AGE` window. Does NOT read the bytes.
+#[cfg(windows)]
+fn helper_frame_fresh() -> bool {
+    let path = helper_frame_path();
+    let Ok(meta) = std::fs::metadata(&path) else {
+        return false;
+    };
+    let Ok(modified) = meta.modified() else {
+        return false;
+    };
+    match std::time::SystemTime::now().duration_since(modified) {
+        Ok(age) => age <= HELPER_FRAME_MAX_AGE,
+        Err(_) => true, // Clock skew: modified is in the future, treat as fresh.
+    }
+}
+
+/// Reads the helper's snapshot. The file is `[8-byte LE unix millis][JPEG]`.
+/// Returns `(width, height, jpeg_bytes)` on success. Width/height are read
+/// back by decoding the JPEG header.
+#[cfg(windows)]
+fn read_helper_frame() -> Option<(u32, u32, Vec<u8>)> {
+    if !helper_frame_fresh() {
+        return None;
+    }
+    let raw = std::fs::read(helper_frame_path()).ok()?;
+    if raw.len() < 16 {
+        return None;
+    }
+    let jpeg = raw[8..].to_vec();
+    // Decode just enough to get width/height.
+    let decoded = image::ImageReader::with_format(
+        std::io::Cursor::new(&jpeg),
+        image::ImageFormat::Jpeg,
+    )
+    .into_dimensions()
+    .ok()?;
+    Some((decoded.0, decoded.1, jpeg))
+}
+
+#[cfg(not(windows))]
+fn helper_frame_fresh() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+fn read_helper_frame() -> Option<(u32, u32, Vec<u8>)> {
+    None
+}
+
+/// TCP loopback port the helper listens on. Mirrors RustDesk's convention of
+/// using a fixed port for service↔child IPC.
+#[cfg(windows)]
+pub const HELPER_INPUT_PORT: u16 = 21120;
+
+#[cfg(windows)]
+static HELPER_CONN: std::sync::Mutex<Option<std::net::TcpStream>> = std::sync::Mutex::new(None);
+
+/// Sends an `InputAction` to the SYSTEM service-helper over a persistent
+/// loopback TCP connection, as a single `\n`-terminated JSON line. Returns
+/// true on success. Opens the connection lazily; drops it on write error so
+/// the next call reconnects.
+#[cfg(windows)]
+fn forward_to_helper(action: &InputAction) -> bool {
+    use std::io::Write as _;
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    if !helper_frame_fresh() {
+        return false;
+    }
+    let Ok(json) = serde_json::to_string(action) else {
+        return false;
+    };
+    let mut slot = HELPER_CONN.lock().unwrap_or_else(|p| p.into_inner());
+    if slot.is_none() {
+        let conn = TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], HELPER_INPUT_PORT)),
+            Duration::from_millis(200),
+        );
+        match conn {
+            Ok(s) => {
+                let _ = s.set_nodelay(true);
+                let _ = s.set_write_timeout(Some(Duration::from_millis(200)));
+                *slot = Some(s);
+            }
+            Err(_) => return false,
+        }
+    }
+    if let Some(stream) = slot.as_mut() {
+        let mut line = json.into_bytes();
+        line.push(b'\n');
+        if stream.write_all(&line).is_ok() {
+            return true;
+        }
+        // Write failed: drop the connection so the next call reconnects.
+        *slot = None;
+    }
+    false
 }
 
 /// Max age of the helper's snapshot that still counts as "live". The helper
@@ -744,7 +916,7 @@ fn capture_jpeg(quality: u8) -> Result<(u32, u32, Vec<u8>)> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let screen = Screen::all().map_err(|error| anyhow!("無法列出螢幕：{error}"))?.into_iter().next().context("找不到可擷取的螢幕")?;
+        let screen = primary_screen()?;
         let captured = screen.capture().map_err(|error| anyhow!("螢幕擷取失敗：{error}"))?;
         #[cfg(target_os = "macos")]
         let (width, height) = (screen.display_info.width, screen.display_info.height);
@@ -757,6 +929,16 @@ fn capture_jpeg(quality: u8) -> Result<(u32, u32, Vec<u8>)> {
         ).context("螢幕畫面資料無效")?;
         Ok((width, height, encode_jpeg(&image, quality).context("無法編碼桌面畫面")?))
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn primary_screen() -> Result<Screen> {
+    let screens = Screen::all().map_err(|error| anyhow!("無法列出螢幕：{error}"))?;
+    #[cfg(windows)]
+    if let Some(primary) = screens.iter().find(|screen| screen.display_info.is_primary) {
+        return Ok(*primary);
+    }
+    screens.into_iter().next().context("找不到可擷取的螢幕")
 }
 
 fn encode_jpeg(captured: &capture_image::RgbaImage, quality: u8) -> Option<Vec<u8>> {
@@ -1206,7 +1388,7 @@ impl ViewerMedia {
                             height,
                             jpeg_base64,
                         }) => {
-                            this.show_jpeg((width, height), &jpeg_base64);
+                            let picture = this.show_jpeg((width, height), &jpeg_base64);
                             let sequence = JPEG_SEQUENCE;
                             let ack = SecurePayload::FrameAck { sequence };
                             send_payload(&crypto, &outbound, session, &ack);
@@ -1214,10 +1396,8 @@ impl ViewerMedia {
                                 && last_thumbnail
                                     .is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
                             {
-                                if let Some(jpeg) = STANDARD
-                                    .decode(&jpeg_base64)
-                                    .ok()
-                                    .and_then(|bytes| image::load_from_memory(&bytes).ok())
+                                if let Some(jpeg) = picture
+                                    .map(image::DynamicImage::ImageRgba8)
                                     .and_then(|image| {
                                         encode_thumbnail(image.thumbnail(320, 180).to_rgb8())
                                     })
@@ -1351,13 +1531,10 @@ impl ViewerMedia {
         })
     }
 
-    fn show_jpeg(&self, desktop: (u32, u32), jpeg_base64: &str) {
-        let image = STANDARD
-            .decode(jpeg_base64)
-            .ok()
-            .and_then(|jpeg| image::load_from_memory(&jpeg).ok());
-        if let Some(image) = image {
-            let rgba = image.to_rgba8();
+    fn show_jpeg(&self, desktop: (u32, u32), jpeg_base64: &str) -> Option<image::RgbaImage> {
+        let jpeg = STANDARD.decode(jpeg_base64).ok()?;
+        let rgba = image::load_from_memory(&jpeg).ok()?.into_rgba8();
+        {
             let size = [rgba.width() as usize, rgba.height() as usize];
             let mut screen = lock(&self.screen);
             screen.desktop = desktop;
@@ -1365,15 +1542,16 @@ impl ViewerMedia {
             screen.jpeg = Some(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()));
             screen.video = false;
             screen.arrived();
-            drop(screen);
-            if let Some(rec) = lock(&self.recorder).as_mut() {
-                let (w, h, luma, chroma) = rgba_to_nv12(size[0], size[1], rgba.as_raw());
-                if let Err(err) = rec.write_nv12(w, h, &luma, &chroma) {
-                    *lock(&self.recording_error) = Some(format!("{err:#}"));
-                    *lock(&self.recorder) = None;
-                }
+        }
+        if let Some(rec) = lock(&self.recorder).as_mut() {
+            let (w, h, luma, chroma) =
+                rgba_to_nv12(rgba.width() as usize, rgba.height() as usize, rgba.as_raw());
+            if let Err(err) = rec.write_nv12(w, h, &luma, &chroma) {
+                *lock(&self.recording_error) = Some(format!("{err:#}"));
+                *lock(&self.recorder) = None;
             }
         }
+        Some(rgba)
     }
 }
 
@@ -1739,7 +1917,8 @@ mod tests {
             capture_image::RgbaImage::from_pixel(160, 90, capture_image::Rgba([220, 40, 35, 255]));
         let jpeg = encode_jpeg(&pixels, 75).unwrap();
         let viewer = ViewerMedia::default();
-        viewer.show_jpeg((160, 90), &STANDARD.encode(jpeg));
+        let decoded = viewer.show_jpeg((160, 90), &STANDARD.encode(jpeg)).unwrap();
+        assert_eq!(decoded.dimensions(), (160, 90));
         let screen = lock(&viewer.screen);
         assert_eq!(screen.desktop, (160, 90));
         assert_eq!(screen.size, (160, 90));
@@ -1752,7 +1931,7 @@ mod tests {
     fn jpeg_desktop_smoke() {
         let (width, height, jpeg) = capture_jpeg(70).expect("capture a desktop");
         let viewer = ViewerMedia::default();
-        viewer.show_jpeg((width, height), &STANDARD.encode(jpeg));
+        viewer.show_jpeg((width, height), &STANDARD.encode(jpeg)).unwrap();
         let screen = lock(&viewer.screen);
         assert_eq!(screen.desktop, (width, height));
         assert!(

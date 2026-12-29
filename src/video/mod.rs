@@ -55,7 +55,7 @@ impl VideoFormat {
     /// cost less than proportionally, as neighbouring frames differ less.
     pub fn target_bitrate(self) -> u32 {
         let pixels = self.width as f64 * self.height as f64;
-        let rate = pixels * 60.0 * 0.1 * (self.fps as f64 / 60.0).powf(0.7);
+        let rate = pixels * 60.0 * 0.12 * (self.fps as f64 / 60.0).powf(0.7);
         (rate as u32).clamp(2_000_000, 60_000_000)
     }
 }

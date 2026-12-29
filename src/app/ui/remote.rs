@@ -14,6 +14,7 @@ pub(crate) enum Icon {
     Record,
     AutoLock,
     LockNow,
+    Privacy,
 }
 
 impl OpenMyDeskApp {
@@ -27,6 +28,30 @@ impl OpenMyDeskApp {
                 .show(ui, |ui| self.draw_session_bar(ui, ctx));
         }
         let en = self.en();
+        if self.privacy_pending.is_some_and(|time| time.elapsed() > Duration::from_secs(3)) {
+            self.privacy_pending = None;
+            self.privacy_failed = true;
+            self.privacy_error = Some(tr(en, "等待被控端回應逾時", "Timed out waiting for the remote PC").to_owned());
+        }
+        if self.privacy_failed {
+            bar(Panel::top("privacy-unavailable"), RAISED, 10).show(ui, |ui| {
+                let reason = self.privacy_error.as_deref().unwrap_or(tr(
+                    en,
+                    "被控端未提供失敗原因，請更新被控端程式",
+                    "The remote PC did not provide a reason. Update its app.",
+                ));
+                ui.label(format!("{}：{reason}", tr(en, "無法切換隱私模式", "Could not switch privacy mode")));
+            });
+        }
+        if self.privacy_local_notice.is_some_and(|when| when.elapsed() < Duration::from_secs(20)) {
+            bar(Panel::top("local-privacy-release"), RAISED, 10).show(ui, |ui| {
+                ui.label(tr(
+                    en,
+                    "現場使用者已解除隱私畫面；遠端連線仍保持，現在雙方都能看到並操作桌面。",
+                    "Someone at the host removed the privacy screen. The connection is still active and both sides can use the desktop.",
+                ));
+            });
+        }
         let blocked = lock(&self.viewer.screen).blocked;
         if blocked {
             bar(Panel::top("session-blocked"), RAISED, 10).show(ui, |ui| {
@@ -35,8 +60,8 @@ impl OpenMyDeskApp {
                     dot(ui, BUSY);
                     ui.label(tr(
                         en,
-                        "對方電腦停在鎖定畫面或系統管理員確認視窗，解除後即可繼續操控。",
-                        "The remote computer is at a lock screen or admin prompt. Unlock or dismiss it to continue.",
+                        "暫時收不到 Windows 登入畫面或管理員確認視窗。若提示持續，請在對方電腦解鎖或關閉確認視窗。",
+                        "Waiting for the Windows sign-in screen or admin prompt. If it stays unavailable, unlock the remote PC or close the prompt there.",
                     ));
                 });
             });
@@ -248,6 +273,20 @@ impl OpenMyDeskApp {
                     self.viewer.set_audio_muted(self.audio_muted);
                 }
                 if self.controller_allow_control {
+                    if self.controller_about.as_ref().is_some_and(|about| about.privacy_mode) {
+                        let hint = if self.privacy_pending.is_some() {
+                            tr(en, "正在切換隱私模式…", "Switching privacy mode…")
+                        } else if self.privacy_enabled {
+                            tr(en, "隱私畫面已開啟，按一下關閉", "Privacy screen is on. Click to turn it off.")
+                        } else {
+                            tr(en, "開啟隱私畫面，隱藏被控端實體螢幕", "Show a privacy wallpaper on the host screen")
+                        };
+                        if bar_icon(ui, Icon::Privacy, self.privacy_enabled, hint).clicked()
+                            && self.privacy_pending.is_none()
+                        {
+                            self.toggle_privacy();
+                        }
+                    }
                     let auto_lock = self.lock_remote_on_disconnect;
                     let auto_hint = if auto_lock {
                         tr(
@@ -662,6 +701,11 @@ pub(crate) fn bar_button(
             if matches!(icon, Icon::AutoLock) {
                 painter.circle_filled(center + vec2(0.0, 2.5), 1.8, color);
             }
+        }
+        Icon::Privacy => {
+            let screen = Rect::from_center_size(center, vec2(17.0, 12.0));
+            painter.rect_stroke(screen, 2.0, stroke, egui::StrokeKind::Middle);
+            painter.line_segment([center + vec2(-8.0, 7.0), center + vec2(8.0, -7.0)], stroke);
         }
     }
     response

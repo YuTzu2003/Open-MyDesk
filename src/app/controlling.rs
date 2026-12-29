@@ -501,6 +501,23 @@ impl OpenMyDeskApp {
                     }
                 }
             }
+            Some(SecurePayload::PrivacyModeStatus { enabled, failed, error })
+                if self.controller_session_id.as_deref() == Some(session_id)
+                    && self.controller_started_at.is_some()
+                    && self.controller_allow_control =>
+            {
+                self.privacy_enabled = enabled;
+                self.privacy_pending = None;
+                self.privacy_failed = failed;
+                self.privacy_error = error;
+            }
+            Some(SecurePayload::PrivacyReleasedLocally)
+                if self.controller_session_id.as_deref() == Some(session_id)
+                    && self.controller_started_at.is_some() =>
+            {
+                self.privacy_enabled = false;
+                self.privacy_local_notice = Some(Instant::now());
+            }
             Some(_) => {}
             None => {
                 if self.controller_used_password.take().is_some() {
@@ -595,6 +612,11 @@ impl OpenMyDeskApp {
 
     pub(crate) fn clear_remote_screen(&mut self) {
         self.viewer = Arc::default();
+        self.privacy_enabled = false;
+        self.privacy_pending = None;
+        self.privacy_failed = false;
+        self.privacy_error = None;
+        self.privacy_local_notice = None;
         self.video_painter.clear();
         self.jpeg_texture = None;
         self.cursor_texture = None;
@@ -612,6 +634,14 @@ impl OpenMyDeskApp {
         {
             crate::media::send_payload(&self.crypto, &client.outbound, session_id, payload);
         }
+    }
+
+    pub(crate) fn toggle_privacy(&mut self) {
+        let request = SecurePayload::SetPrivacyMode(!self.privacy_enabled);
+        self.privacy_failed = !self.controller_session_id.as_deref()
+            .is_some_and(|id| self.send_to_host(id, &request));
+        self.privacy_pending = (!self.privacy_failed).then(Instant::now);
+        self.privacy_error = None;
     }
 
     pub(crate) fn send_to_host(&self, session_id: &str, payload: &SecurePayload) -> bool {

@@ -239,18 +239,6 @@ impl OpenMyDeskApp {
                             if !session.file_drop {
                                 *lock(&self.host_media.session) = Some(session_id);
                             }
-                            if !session.file_drop
-                                && session.allow_control
-                                && in_remote_desktop()
-                                && self.can_take_over.load(Ordering::Relaxed)
-                            {
-                                session.taking_over = true;
-                                thread::spawn(|| {
-                                    if let Err(error) = session::take_over() {
-                                        tracing::warn!("Remote Desktop stays: {error:#}");
-                                    }
-                                });
-                            }
                             if let Some(client) = &self.host_client
                                 && !session.file_drop
                             {
@@ -299,6 +287,7 @@ impl OpenMyDeskApp {
                                         device_id: None,
                                         specs: Some(Specs::of_this_computer()),
                                         role,
+                                        privacy_mode: cfg!(windows) && role == share::Role::Normal,
                                         ..About::default()
                                     };
                                     let about = share::about_message(&about);
@@ -473,6 +462,8 @@ impl OpenMyDeskApp {
             screen_lost: None,
             taking_over: false,
             lock_on_disconnect: false,
+            #[cfg(windows)]
+            privacy: None,
         });
         self.send_host_control(ClientMessage::Respond {
             session_id: offer.session_id.clone(),
@@ -594,6 +585,8 @@ impl OpenMyDeskApp {
                     session.lock_on_disconnect = enabled;
                 }
             }
+            #[cfg(windows)]
+            Some(SecurePayload::SetPrivacyMode(enabled)) => self.set_host_privacy(session_id, enabled),
             Some(_) => {}
             None => {
                 self.send_host_control(ClientMessage::CloseSession {
@@ -684,6 +677,9 @@ impl OpenMyDeskApp {
     }
 
     pub(crate) fn forget_active_session(&mut self, session: &HostSession, result: &str) {
+        #[cfg(windows)]
+        lock(&self.host_media.privacy_session)
+            .take_if(|active| active.as_str() == session.session_id);
         lock(&self.host_media.input).revoke();
         self.share.disconnect(&session.session_id);
         lock(&self.host_media.session).take_if(|id| *id == session.session_id);
@@ -714,32 +710,133 @@ impl OpenMyDeskApp {
         }
     }
 
-    /// The last one to connect is in control, so Windows Remote Desktop ends the
-    /// session. So does a Remote Desktop window that hides the screen.
-    pub(crate) fn end_if_remote_desktop_took_over(
+    #[cfg(windows)]
+    pub(crate) fn set_host_privacy(&mut self, id: &str, enabled: bool) {
+        let Some(session) = [&mut self.host_previous, &mut self.host_session]
+            .into_iter()
+            .flatten()
+            .find(|session| session.started_at.is_some())
+            .filter(|session| {
+                session.session_id == id && session.authenticated && session.allow_control && !session.file_drop
+            })
+        else {
+            return;
+        };
+        let mut error = None;
+        if !enabled {
+            session.privacy = None;
+            lock(&self.host_media.privacy_session)
+                .take_if(|active| active.as_str() == id);
+        } else if session.privacy.is_none() {
+            match privacy::Curtain::show() {
+                Ok(curtain) => {
+                    *lock(&self.host_media.privacy_session) = Some(id.to_owned());
+                    session.privacy = Some(curtain);
+                }
+                Err(reason) => {
+                    tracing::warn!("Privacy wallpaper unavailable: {reason:#}");
+                    error = Some(format!("{reason:#}").chars().take(160).collect());
+                }
+            }
+        }
+        let active = session.privacy.is_some();
+        self.send_privacy_status(id, active, error);
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn poll_privacy(&mut self) {
+        let Some(session) = [&mut self.host_previous, &mut self.host_session]
+            .into_iter()
+            .flatten()
+            .find(|session| session.privacy.is_some())
+        else {
+            return;
+        };
+        let state = session.privacy.as_ref().expect("checked above").state();
+        if state == privacy::CurtainState::Active {
+            return;
+        }
+        session.privacy = None;
+        let id = session.session_id.clone();
+        lock(&self.host_media.privacy_session)
+            .take_if(|active| active.as_str() == id);
+        self.send_privacy_status(&id, false, None);
+        if state == privacy::CurtainState::ReleasedLocally
+            && let Some(client) = &self.host_client
+        {
+            media::send_payload(
+                &self.crypto,
+                &client.outbound,
+                &id,
+                &SecurePayload::PrivacyReleasedLocally,
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    fn send_privacy_status(&self, id: &str, enabled: bool, error: Option<String>) {
+        if let Some(client) = &self.host_client {
+            media::send_payload(
+                &self.crypto,
+                &client.outbound,
+                id,
+                &SecurePayload::PrivacyModeStatus {
+                    enabled,
+                    failed: error.is_some(),
+                    error,
+                },
+            );
+        }
+    }
+
+    pub(crate) fn poll_remote_desktop(&mut self) {
+        let remote = in_remote_desktop();
+        let disconnected = remote && !screen_available() && session::remote_desktop_disconnected();
+        if self.update_remote_desktop_session(remote, disconnected) {
+            thread::spawn(|| {
+                if let Err(error) = session::take_over() {
+                    tracing::warn!("Remote Desktop stays: {error:#}");
+                }
+            });
+        }
+    }
+
+    /// Updates the active session and returns whether to request a console handoff.
+    pub(crate) fn update_remote_desktop_session(
         &mut self,
         in_remote_desktop: bool,
-        screen: bool,
-    ) {
+        disconnected: bool,
+    ) -> bool {
         // The one in control, not one that is being verified.
         let Some(session) = [&mut self.host_previous, &mut self.host_session]
             .into_iter()
             .flatten()
             .find(|session| session.started_at.is_some())
         else {
-            return;
+            return false;
         };
-        if screen {
+        if !in_remote_desktop || !disconnected {
             session.screen_lost = None;
         }
         if !in_remote_desktop {
             session.in_remote_desktop = false;
             session.taking_over = false;
-            return;
+            return false;
         }
-        // An administrator prompt hides the screen for a moment, too.
+        // An RDP client that is still attached can resume after its window is
+        // restored. Only a confirmed disconnect starts the timeout.
+        let take_over = session.in_remote_desktop
+            && session.authenticated
+            && session.allow_control
+            && !session.file_drop
+            && !session.taking_over
+            && self.can_take_over.load(Ordering::Relaxed);
+        if take_over {
+            session.taking_over = true;
+            session.screen_lost = None;
+        }
         let patience = if session.taking_over { 15 } else { 3 };
-        let lost = !screen
+        let lost = disconnected
             && session
                 .screen_lost
                 .get_or_insert_with(Instant::now)
@@ -749,6 +846,7 @@ impl OpenMyDeskApp {
             self.end_host_sessions(REMOTE_DESKTOP_REASON, "由 Windows 遠端桌面接手");
             self.notice = "由 Windows 遠端桌面接手，連線已中斷".to_owned();
         }
+        take_over
     }
 
     pub(crate) fn change_take_over(&mut self, enabled: bool) {
