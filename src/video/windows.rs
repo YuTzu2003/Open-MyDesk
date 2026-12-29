@@ -1,7 +1,8 @@
 use super::*;
+use screenshots::Screen;
 use windows::{
     Win32::{
-        Foundation::HMODULE,
+        Foundation::{HMODULE, POINT},
         Graphics::{
             Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
             Direct3D11::*,
@@ -12,6 +13,7 @@ use windows::{
             CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
         },
         System::Variant::VARIANT,
+        UI::WindowsAndMessaging::GetCursorPos,
     },
     core::{GUID, Interface},
 };
@@ -113,6 +115,7 @@ pub struct ScreenEncoder {
     context: ID3D11DeviceContext,
     output: IDXGIOutput1,
     duplication: Option<IDXGIOutputDuplication>,
+    privacy: bool,
     converter: Converter,
     encoder: Encoder,
     refine_left: u32,
@@ -127,6 +130,14 @@ pub struct ScreenEncoder {
 impl ScreenEncoder {
     /// `avoid` names encoders that turned out not to work here.
     pub fn new(settings: VideoSettings, avoid: &[String]) -> Result<Self> {
+        Self::new_with_source(settings, avoid, false)
+    }
+
+    pub fn new_privacy(settings: VideoSettings, avoid: &[String]) -> Result<Self> {
+        Self::new_with_source(settings, avoid, true)
+    }
+
+    fn new_with_source(settings: VideoSettings, avoid: &[String], privacy: bool) -> Result<Self> {
         start_media()?;
         let (adapter, output) = primary_output()?;
         let (device, context) = create_device(Some(&adapter))?;
@@ -143,6 +154,7 @@ impl ScreenEncoder {
             context,
             output,
             duplication: None,
+            privacy,
             converter,
             encoder,
             refine_left: 0,
@@ -153,7 +165,9 @@ impl ScreenEncoder {
             fed_since: None,
             delivered: false,
         };
-        this.duplicate()?;
+        if !privacy {
+            this.duplicate()?;
+        }
         Ok(this)
     }
 
@@ -195,7 +209,11 @@ impl ScreenEncoder {
             std::thread::sleep(due.saturating_duration_since(Instant::now()));
         }
         let mut capture = Capture::default();
-        let changed = self.acquire(&mut capture, keyframe)?;
+        let changed = if self.privacy {
+            self.acquire_privacy(&mut capture)?
+        } else {
+            self.acquire(&mut capture, keyframe)?
+        };
         if changed {
             self.refine_left = REFINE_FRAMES;
         }
@@ -265,6 +283,44 @@ impl ScreenEncoder {
         copied?;
         self.has_picture = true;
         Ok(changed)
+    }
+
+    fn acquire_privacy(&mut self, capture: &mut Capture) -> Result<bool> {
+        let screens = Screen::all().map_err(|error| anyhow::anyhow!("{error}"))?;
+        let screen = screens
+            .iter()
+            .find(|screen| screen.display_info.is_primary)
+            .or_else(|| screens.first())
+            .context("No primary display")?;
+        let image = screen.capture().map_err(|error| anyhow::anyhow!("{error}"))?;
+        ensure!(
+            image.dimensions() == self.desktop,
+            "Desktop size changed during privacy mode"
+        );
+        let mut bgra = image.into_raw();
+        for pixel in bgra.chunks_exact_mut(4) {
+            pixel.swap(0, 2);
+        }
+        unsafe {
+            self.context.UpdateSubresource(
+                &self.converter.desktop,
+                0,
+                None,
+                bgra.as_ptr().cast(),
+                self.desktop.0 * 4,
+                0,
+            );
+            let mut position = POINT::default();
+            if GetCursorPos(&mut position).is_ok() {
+                capture.cursor = Some(Some((position.x, position.y)));
+            }
+        }
+        self.has_picture = true;
+        Ok(true)
+    }
+
+    pub fn is_privacy(&self) -> bool {
+        self.privacy
     }
 
     /// True when the settings or the screen no longer match this encoder.

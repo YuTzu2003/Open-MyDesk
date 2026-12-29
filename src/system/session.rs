@@ -30,7 +30,10 @@ use windows::{
                 HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW,
                 RegSetKeyValueW,
             },
-            RemoteDesktop::{ProcessIdToSessionId, WTSGetActiveConsoleSessionId},
+            RemoteDesktop::{
+                ProcessIdToSessionId, WTS_CURRENT_SESSION, WTSConnectState, WTSDisconnected,
+                WTSFreeMemory, WTSGetActiveConsoleSessionId, WTSQuerySessionInformationW,
+            },
             StationsAndDesktops::{
                 CloseDesktop, DESKTOP_CONTROL_FLAGS, DESKTOP_READOBJECTS,
                 GetUserObjectInformationW, OpenInputDesktop, UOI_NAME,
@@ -120,6 +123,30 @@ pub fn in_remote_desktop() -> bool {
     unsafe {
         ProcessIdToSessionId(GetCurrentProcessId(), &mut session).is_ok()
             && WTSGetActiveConsoleSessionId() != session
+    }
+}
+
+/// A minimized RDP client may stop providing a screen while staying connected.
+pub fn remote_desktop_disconnected() -> bool {
+    let mut buffer = PWSTR::null();
+    let mut bytes = 0;
+    unsafe {
+        if WTSQuerySessionInformationW(
+            None,
+            WTS_CURRENT_SESSION,
+            WTSConnectState,
+            &mut buffer,
+            &mut bytes,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let disconnected = !buffer.is_null()
+            && bytes as usize >= size_of::<i32>()
+            && buffer.0.cast::<i32>().read_unaligned() == WTSDisconnected.0;
+        WTSFreeMemory(buffer.0.cast());
+        disconnected
     }
 }
 

@@ -27,6 +27,18 @@
     <Icon Id="AppIcon" SourceFile="assets\open-mydesk.ico" />
     <Property Id="ARPPRODUCTICON" Value="AppIcon" />
 
+    <!-- Launch the window after an interactive install has finished. The
+         Run entry below starts it hidden in the tray at later sign-ins. -->
+    <CustomAction Id="LaunchAfterInstall"
+                  FileRef="MainExeFile"
+                  ExeCommand=""
+                  Execute="immediate"
+                  Return="asyncNoWait" />
+    <InstallUISequence>
+      <Custom Action="LaunchAfterInstall" After="ExecuteAction"
+              Condition="NOT Installed AND UILevel &gt;= 3" />
+    </InstallUISequence>
+
     <!-- Program files -->
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="Open-MyDesk">

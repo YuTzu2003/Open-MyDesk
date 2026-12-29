@@ -42,6 +42,9 @@ mod controlling;
 mod hosting;
 mod input;
 mod media;
+#[cfg(windows)]
+mod privacy;
+#[cfg(windows)]
 #[cfg(test)]
 mod tests;
 #[cfg_attr(unix, path = "unix/tray.rs")]
@@ -271,6 +274,8 @@ struct HostSession {
     taking_over: bool,
     /// Whether the controller asked to lock this computer on disconnect.
     lock_on_disconnect: bool,
+    #[cfg(windows)]
+    privacy: Option<privacy::Curtain>,
 }
 
 const REMOTE_DESKTOP_REASON: &str = "對方電腦正由 Windows 遠端桌面使用，連線已中斷";
@@ -390,6 +395,11 @@ struct OpenMyDeskApp {
     show_traffic: bool,
     audio_muted: bool,
     lock_remote_on_disconnect: bool,
+    privacy_enabled: bool,
+    privacy_pending: Option<Instant>,
+    privacy_failed: bool,
+    privacy_error: Option<String>,
+    privacy_local_notice: Option<Instant>,
     traffic: Traffic,
     new_password: String,
     confirm_password: String,
@@ -532,6 +542,11 @@ impl OpenMyDeskApp {
             show_traffic: true,
             audio_muted: false,
             lock_remote_on_disconnect: false,
+            privacy_enabled: false,
+            privacy_pending: None,
+            privacy_failed: false,
+            privacy_error: None,
+            privacy_local_notice: None,
             traffic: Traffic::default(),
             new_password: String::new(),
             confirm_password: String::new(),
@@ -645,10 +660,12 @@ impl OpenMyDeskApp {
         }
         self.answer_host();
         self.expire_pending_auth();
-        if self.host_session.is_some() {
-            self.end_if_remote_desktop_took_over(in_remote_desktop(), screen_available());
-        }
         self.poll_take_over_setting();
+        #[cfg(windows)]
+        self.poll_privacy();
+        if self.host_session.is_some() {
+            self.poll_remote_desktop();
+        }
         #[cfg(windows)]
         self.poll_service_setting();
         self.poll_server_check();
@@ -960,6 +977,8 @@ fn run_service_helper() {
     // (user-side can't see Winlogon) and streams it to the mobile viewer.
     // Format: [8-byte little-endian unix millis][JPEG bytes].
     let snapshot = dir.join("winlogon-capture.jpg");
+    let _ = std::fs::remove_file(&snapshot);
+    let mut capturing = false;
     let mut last_log = std::time::Instant::now();
     let mut heartbeat_desk = String::new();
     loop {
@@ -972,6 +991,17 @@ fn run_service_helper() {
                 continue;
             }
         };
+        // The user process already captures the normal desktop. Keep this
+        // worker idle there and discard the last secure frame after sign-in.
+        if desk_name.eq_ignore_ascii_case("Default") {
+            if std::mem::take(&mut capturing) {
+                let _ = std::fs::remove_file(&snapshot);
+                heartbeat_desk.clear();
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            continue;
+        }
+        capturing = true;
         match capture_screen_as_jpeg(55) {
             Ok((w, h, bytes)) => {
                 let now_ms = std::time::SystemTime::now()
@@ -1203,7 +1233,12 @@ fn capture_screen_as_jpeg(quality: u8) -> Result<(u32, u32, Vec<u8>)> {
     let scale = (1920.0 / w as f64).min(1200.0 / h as f64).min(1.0);
     let tw = (w as f64 * scale).round().max(1.0) as u32;
     let th = (h as f64 * scale).round().max(1.0) as u32;
-    let thumb = image::DynamicImage::ImageRgba8(image::imageops::thumbnail(&img, tw, th)).to_rgb8();
+    let frame = if (tw, th) == (w, h) {
+        img
+    } else {
+        image::imageops::thumbnail(&img, tw, th)
+    };
+    let thumb = image::DynamicImage::ImageRgba8(frame).into_rgb8();
     let mut out = Vec::new();
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
         .encode(&thumb, tw, th, image::ExtendedColorType::Rgb8)

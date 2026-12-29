@@ -667,6 +667,8 @@ fn hosted(id: &str, started: bool) -> HostSession {
         screen_lost: None,
         taking_over: false,
         lock_on_disconnect: false,
+        #[cfg(windows)]
+        privacy: None,
     }
 }
 
@@ -765,16 +767,28 @@ fn closed(viewer: &mut Viewer) -> Vec<(String, String)> {
 }
 
 #[test]
+fn minimizing_windows_remote_desktop_preserves_the_hosted_session() {
+    let mut session = hosted("first", true);
+    session.in_remote_desktop = true;
+    session.screen_lost = Instant::now().checked_sub(Duration::from_secs(20));
+    let mut viewer = hosting(session);
+
+    // RDP is still attached even while Windows stops providing a screen.
+    viewer.app.update_remote_desktop_session(true, false);
+    assert!(viewer.app.host_session.as_ref().unwrap().screen_lost.is_none());
+    assert!(closed(&mut viewer).is_empty());
+    assert_eq!(lock(&viewer.app.host_media.session).as_deref(), Some("first"));
+}
+
+#[test]
 fn windows_remote_desktop_ends_the_hosted_session() {
     let ended = || vec![("first".to_owned(), REMOTE_DESKTOP_REASON.to_owned())];
 
-    // Someone signs in through Remote Desktop.
+    // A console session stays connected until someone signs in through RDP.
     let mut viewer = hosting(hosted("first", true));
-    viewer.app.end_if_remote_desktop_took_over(false, true);
-    // A lock screen without Remote Desktop only pauses the session.
-    viewer.app.end_if_remote_desktop_took_over(false, false);
+    viewer.app.update_remote_desktop_session(false, false);
     assert!(closed(&mut viewer).is_empty());
-    viewer.app.end_if_remote_desktop_took_over(true, true);
+    viewer.app.update_remote_desktop_session(true, false);
     assert_eq!(closed(&mut viewer), ended());
     assert!(viewer.app.host_session.is_none());
     assert!(lock(&viewer.app.host_media.session).is_none());
@@ -786,17 +800,17 @@ fn windows_remote_desktop_ends_the_hosted_session() {
         session.in_remote_desktop = true;
         session.taking_over = taking_over;
         let mut viewer = hosting(session);
-        viewer.app.end_if_remote_desktop_took_over(true, true);
-        viewer.app.end_if_remote_desktop_took_over(true, false);
+        viewer.app.update_remote_desktop_session(true, false);
+        viewer.app.update_remote_desktop_session(true, true);
         assert!(closed(&mut viewer).is_empty());
         let session = viewer.app.host_session.as_mut().unwrap();
         *session.screen_lost.as_mut().unwrap() -= Duration::from_secs(4);
-        viewer.app.end_if_remote_desktop_took_over(true, false);
+        viewer.app.update_remote_desktop_session(true, true);
         assert_eq!(closed(&mut viewer).is_empty(), taking_over);
         if taking_over {
             // It worked, but then someone signs in again.
-            viewer.app.end_if_remote_desktop_took_over(false, true);
-            viewer.app.end_if_remote_desktop_took_over(true, true);
+            viewer.app.update_remote_desktop_session(false, false);
+            viewer.app.update_remote_desktop_session(true, false);
             assert_eq!(closed(&mut viewer), ended());
         }
     }
@@ -805,8 +819,21 @@ fn windows_remote_desktop_ends_the_hosted_session() {
     let mut session = hosted("first", false);
     session.screen_lost = Instant::now().checked_sub(Duration::from_secs(60));
     let mut viewer = hosting(session);
-    viewer.app.end_if_remote_desktop_took_over(true, false);
+    viewer.app.update_remote_desktop_session(true, true);
     assert!(viewer.app.host_session.is_some());
+}
+
+#[test]
+fn rdp_handoff_can_start_when_authorization_arrives_after_connecting() {
+    let mut session = hosted("first", true);
+    session.in_remote_desktop = true;
+    let mut viewer = hosting(session);
+
+    assert!(!viewer.app.update_remote_desktop_session(true, false));
+    viewer.app.can_take_over.store(true, Ordering::Relaxed);
+    assert!(viewer.app.update_remote_desktop_session(true, false));
+    assert!(!viewer.app.update_remote_desktop_session(true, false));
+    assert!(closed(&mut viewer).is_empty());
 }
 
 #[test]
@@ -913,4 +940,64 @@ fn controller_can_toggle_lock_on_disconnect_when_allowed() {
         .app
         .handle_host_payload("s1", Some(SecurePayload::SetLockOnDisconnect(false)));
     assert!(!viewer.app.host_session.as_ref().unwrap().lock_on_disconnect);
+}
+
+#[test]
+fn privacy_toggle_waits_for_the_current_host() {
+    let mut viewer = Viewer::new();
+    let id = viewer.app.controller_session_id.clone().unwrap();
+    viewer.app.toggle_privacy();
+    let Outbound::Binary(message) = viewer.sent.try_recv().unwrap() else {
+        panic!("expected request");
+    };
+    let (session, packet) = split_relay_frame(&message).unwrap();
+    assert_eq!(session, id);
+    assert!(matches!(
+        viewer.host.open(session, packet).unwrap(),
+        SecurePayload::SetPrivacyMode(true)
+    ));
+    assert!(!viewer.app.privacy_enabled);
+    assert!(viewer.app.privacy_pending.is_some());
+
+    let active = || Some(SecurePayload::PrivacyModeStatus {
+        enabled: true,
+        failed: false,
+        error: None,
+    });
+    viewer.app.handle_controller_payload("previous", active());
+    assert!(!viewer.app.privacy_enabled);
+    viewer.app.handle_controller_payload(&id, active());
+    assert!(viewer.app.privacy_enabled);
+    assert!(viewer.app.privacy_pending.is_none());
+    viewer.app.handle_controller_payload(&id, Some(SecurePayload::PrivacyReleasedLocally));
+    assert!(!viewer.app.privacy_enabled);
+    assert!(viewer.app.privacy_local_notice.is_some());
+    assert!(viewer.app.controller_session_id.is_some());
+    viewer.app.clear_remote_screen();
+    assert!(!viewer.app.privacy_enabled);
+}
+
+#[cfg(windows)]
+#[test]
+fn only_an_authorized_active_controller_can_request_privacy() {
+    let id = Uuid::new_v4().to_string();
+    let mut viewer = hosting(hosted(&id, true));
+    let channel = |host| SecureChannel::from_shared_secret(b"secret", &id, host).unwrap();
+    lock(&viewer.app.crypto).insert(id.clone(), channel(true));
+    viewer.app.host_session.as_mut().unwrap().allow_control = false;
+    viewer.app.handle_host_payload(&id, Some(SecurePayload::SetPrivacyMode(false)));
+    assert!(viewer.sent.try_recv().is_err());
+
+    viewer.app.host_session.as_mut().unwrap().allow_control = true;
+    viewer.app.handle_host_payload("previous", Some(SecurePayload::SetPrivacyMode(false)));
+    assert!(viewer.sent.try_recv().is_err());
+    viewer.app.handle_host_payload(&id, Some(SecurePayload::SetPrivacyMode(false)));
+    let Outbound::Binary(message) = viewer.sent.try_recv().unwrap() else {
+        panic!("expected status");
+    };
+    let (session, packet) = split_relay_frame(&message).unwrap();
+    assert!(matches!(
+        channel(false).open(session, packet).unwrap(),
+        SecurePayload::PrivacyModeStatus { enabled: false, failed: false, error: None }
+    ));
 }

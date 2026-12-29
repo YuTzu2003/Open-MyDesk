@@ -142,6 +142,7 @@ pub struct About {
     pub specs: Option<Specs>,
     /// What this peer wants from the session. Absent in older versions.
     pub role: Role,
+    pub privacy_mode: bool,
 }
 
 pub fn about_message(about: &About) -> Vec<u8> {
@@ -181,6 +182,7 @@ pub fn parse_about(message: &[u8]) -> Option<About> {
             .and_then(|id| crate::peers::normalize_id(&id).ok()),
         specs: about.specs.map(Specs::tidied),
         role: about.role,
+        privacy_mode: about.privacy_mode,
     })
 }
 
